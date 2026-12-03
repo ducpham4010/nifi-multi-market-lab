@@ -1,0 +1,1647 @@
+{
+ "version": 1,
+ "prefix": "hoc:",
+ "lessons": [
+  {
+   "id": "lam-quen",
+   "icon": "play",
+   "title": "Làm quen với Redis",
+   "summary": "Key, value, database; PING, SET, GET, DEL, SCAN",
+   "intro": [
+    "Redis là kho dữ liệu nằm trong RAM: mỗi dữ liệu là một cặp `key` → `value`, đọc ghi mất vài micro giây. Ứng dụng dùng Redis để giữ những thứ cần nhanh: phiên đăng nhập, mã OTP, vị trí tài xế, hàng đợi, bảng xếp hạng.",
+    "Mỗi key có một **kiểu dữ liệu** (string, hash, list, set, sorted set, stream...) và mỗi kiểu có nhóm lệnh riêng. Các bài sau đi lần lượt từng kiểu.",
+    "Tên key nên đặt theo dạng `đối-tượng:id:thuộc-tính`, vd. `driver:1001`, `ride:r240001:events`. Trang Key gom các key theo dấu `:` thành cây thư mục."
+   ],
+   "usecase": "Mọi ví dụ trong hướng dẫn dùng key bắt đầu bằng `hoc:` để không đụng dữ liệu thật. Nên chọn một database trống ở thanh trên (vd. db15) để thực hành, và chạy phần Dọn dẹp ở cuối mỗi bài.",
+   "sections": [
+    {
+     "title": "Lệnh đầu tiên",
+     "text": [
+      "Bấm **Chạy** ở mỗi lệnh: lệnh chạy trong cửa sổ CLI bên cạnh, trên kết nối và database đang chọn. Bấm ✎ để đưa lệnh vào ô gõ, sửa rồi Enter."
+     ],
+     "steps": [
+      {
+       "cmd": "PING",
+       "note": "Kiểm tra kết nối: Redis trả lời PONG.",
+       "out": [
+        "PONG"
+       ]
+      },
+      {
+       "cmd": "SET hoc:xin-chao \"Xin chào Redis\"",
+       "note": "Ghi một giá trị. Giá trị có khoảng trắng thì đặt trong dấu ngoặc kép.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "GET hoc:xin-chao",
+       "note": "Đọc lại. Chuỗi hiện trong ngoặc kép.",
+       "out": [
+        "\"Xin chào Redis\""
+       ]
+      },
+      {
+       "cmd": "TYPE hoc:xin-chao",
+       "note": "Kiểu dữ liệu của key.",
+       "out": [
+        "string"
+       ]
+      },
+      {
+       "cmd": "EXISTS hoc:xin-chao hoc:khong-co",
+       "note": "Đếm bao nhiêu key trong danh sách đang tồn tại.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "DBSIZE",
+       "note": "Số key trong database đang chọn.",
+       "vary": true,
+       "out": [
+        "(integer) 1"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Tìm key",
+     "text": [
+      "`SCAN` duyệt key từng đợt: trả về con trỏ (cursor) cho đợt sau và một danh sách key. Con trỏ về `0` là đã duyệt hết. `MATCH` lọc theo mẫu: `*` là chuỗi bất kỳ, `?` là một ký tự.",
+      "Tránh `KEYS *` trên Redis thật: lệnh duyệt mọi key trong một lần, Redis đứng im tới khi xong. Trang này hỏi lại trước khi chạy `KEYS`."
+     ],
+     "steps": [
+      {
+       "cmd": "SCAN 0 MATCH hoc:* COUNT 100",
+       "note": "Đợt đầu tiên (cursor 0). Kết quả: con trỏ tiếp theo, rồi danh sách key.",
+       "out": [
+        "1) \"0\"\n2) 1) \"hoc:xin-chao\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Xoá",
+     "steps": [
+      {
+       "cmd": "DEL hoc:xin-chao",
+       "note": "Xoá key, trả về số key đã xoá. `UNLINK` cũng xoá nhưng giải phóng bộ nhớ ở luồng nền: nên dùng cho key lớn.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "GET hoc:xin-chao",
+       "note": "Key không còn: (nil).",
+       "out": [
+        "(nil)"
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "Lệnh không phân biệt hoa thường (`get` = `GET`), nhưng tên key thì có.",
+    "Mỗi database (db0–db15) tách biệt hoàn toàn: đổi database ở thanh trên, hoặc gõ `SELECT 15` trong CLI."
+   ]
+  },
+  {
+   "id": "string",
+   "icon": "text",
+   "title": "String: giá trị đơn",
+   "summary": "SET/GET, bộ đếm INCR, OTP có hạn, khoá NX, MSET/MGET",
+   "intro": [
+    "String là kiểu đơn giản nhất: một key giữ một chuỗi (văn bản, số, JSON, cả dữ liệu nhị phân), tối đa 512 MB. Redis hiểu chuỗi chứa số nguyên, nên tăng giảm được ngay trên server."
+   ],
+   "usecase": "Trong app gọi xe: mã OTP đăng nhập (hết hạn sau 5 phút), bộ đếm số chuyến trong ngày, khoá để hai tài xế không cùng nhận một chuyến, cache giá cước.",
+   "sections": [
+    {
+     "title": "Ghi và đọc có hạn dùng",
+     "steps": [
+      {
+       "cmd": "SET hoc:otp:0912345678 482915 EX 300",
+       "note": "`EX 300`: key tự xoá sau 300 giây. `PX` tính bằng mili giây.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "GET hoc:otp:0912345678",
+       "out": [
+        "\"482915\""
+       ]
+      },
+      {
+       "cmd": "TTL hoc:otp:0912345678",
+       "note": "Còn bao nhiêu giây. Bài sau nói kỹ về TTL.",
+       "vary": true,
+       "out": [
+        "(integer) 300"
+       ]
+      },
+      {
+       "cmd": "GETDEL hoc:otp:0912345678",
+       "note": "Đọc rồi xoá luôn: OTP chỉ dùng được một lần.",
+       "out": [
+        "\"482915\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Bộ đếm",
+     "text": [
+      "`INCR`, `INCRBY`, `DECR` chạy nguyên khối trên server: nhiều máy cùng tăng một lúc vẫn không mất lần nào."
+     ],
+     "steps": [
+      {
+       "cmd": "INCR hoc:counter:rides_today",
+       "note": "Key chưa có thì coi là 0 rồi tăng lên 1.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "INCRBY hoc:counter:rides_today 10",
+       "out": [
+        "(integer) 11"
+       ]
+      },
+      {
+       "cmd": "DECR hoc:counter:rides_today",
+       "out": [
+        "(integer) 10"
+       ]
+      },
+      {
+       "cmd": "GET hoc:counter:rides_today",
+       "note": "Số vẫn lưu dưới dạng chuỗi.",
+       "out": [
+        "\"10\""
+       ]
+      },
+      {
+       "cmd": "SET hoc:driver:name \"An\"",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "INCR hoc:driver:name",
+       "note": "Chuỗi không phải số nguyên thì báo lỗi.",
+       "error": true,
+       "out": [
+        "(error) value is not an integer or out of range"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Khoá đơn giản với NX",
+     "text": [
+      "`NX` chỉ ghi khi key **chưa** có. Tài xế nào ghi được trước thì nhận chuyến; người sau nhận (nil). `EX` để khoá tự nhả nếu ứng dụng chết giữa chừng."
+     ],
+     "steps": [
+      {
+       "cmd": "SET hoc:lock:ride:r1 d1001 NX EX 30",
+       "note": "Tài xế d1001 giữ chuyến r1 trong 30 giây.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "SET hoc:lock:ride:r1 d1002 NX EX 30",
+       "note": "d1002 tới sau: không ghi được.",
+       "out": [
+        "(nil)"
+       ]
+      },
+      {
+       "cmd": "GET hoc:lock:ride:r1",
+       "out": [
+        "\"d1001\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Nhiều key một lần",
+     "steps": [
+      {
+       "cmd": "MSET hoc:fare:bike 12000 hoc:fare:taxi 25000",
+       "note": "Ghi nhiều cặp key giá trị trong một lệnh.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "MGET hoc:fare:bike hoc:fare:taxi hoc:fare:limo",
+       "note": "Đọc nhiều key; key không có trả (nil) đúng vị trí.",
+       "out": [
+        "1) \"12000\"\n2) \"25000\"\n3) (nil)"
+       ]
+      },
+      {
+       "cmd": "APPEND hoc:fare:bike \" VND\"",
+       "note": "Nối thêm vào cuối chuỗi, trả độ dài mới.",
+       "out": [
+        "(integer) 9"
+       ]
+      },
+      {
+       "cmd": "STRLEN hoc:fare:bike",
+       "note": "Độ dài tính bằng byte (chữ có dấu chiếm 2–3 byte).",
+       "out": [
+        "(integer) 9"
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:counter:rides_today hoc:driver:name hoc:lock:ride:r1 hoc:fare:bike hoc:fare:taxi"
+  },
+  {
+   "id": "ttl",
+   "icon": "clock",
+   "title": "Thời gian hết hạn (TTL)",
+   "summary": "EXPIRE, TTL, PERSIST: key tự biến mất",
+   "intro": [
+    "Key nào cũng đặt được thời gian sống. Hết giờ thì Redis tự xoá key: không cần job dọn dẹp. Dùng cho phiên đăng nhập, OTP, cache, khoá."
+   ],
+   "sections": [
+    {
+     "title": "Đặt và xem TTL",
+     "steps": [
+      {
+       "cmd": "SET hoc:session:abc k20481",
+       "note": "Phiên đăng nhập của khách k20481.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:session:abc",
+       "note": "-1: key không hết hạn.",
+       "out": [
+        "(integer) -1"
+       ]
+      },
+      {
+       "cmd": "EXPIRE hoc:session:abc 1800",
+       "note": "Hết hạn sau 30 phút. Trả 1 nếu đặt được.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:session:abc",
+       "note": "Số giây còn lại, giảm dần.",
+       "vary": true,
+       "out": [
+        "(integer) 1800"
+       ]
+      },
+      {
+       "cmd": "PTTL hoc:session:abc",
+       "note": "Như TTL nhưng tính bằng mili giây.",
+       "vary": true,
+       "out": [
+        "(integer) 1799994"
+       ]
+      },
+      {
+       "cmd": "PERSIST hoc:session:abc",
+       "note": "Bỏ hạn: key sống mãi.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:session:abc",
+       "out": [
+        "(integer) -1"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:khong-co",
+       "note": "-2: key không tồn tại.",
+       "out": [
+        "(integer) -2"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Ghi đè thì mất hạn",
+     "text": [
+      "`SET` lên key đang có hạn sẽ xoá hạn cũ. Muốn giữ hạn thì thêm `KEEPTTL`."
+     ],
+     "steps": [
+      {
+       "cmd": "SET hoc:cache:fare 25000 EX 600",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "SET hoc:cache:fare 26000 KEEPTTL",
+       "note": "Đổi giá trị, giữ nguyên thời gian còn lại.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:cache:fare",
+       "vary": true,
+       "out": [
+        "(integer) 600"
+       ]
+      },
+      {
+       "cmd": "SET hoc:cache:fare 27000",
+       "note": "Không có KEEPTTL: hạn bị xoá.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "TTL hoc:cache:fare",
+       "out": [
+        "(integer) -1"
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "Trang Key hiện TTL đếm ngược và đổi được bằng một cú bấm."
+   ],
+   "cleanup": "DEL hoc:session:abc hoc:cache:fare"
+  },
+  {
+   "id": "hash",
+   "icon": "list",
+   "title": "Hash: một đối tượng nhiều trường",
+   "summary": "HSET, HGET, HGETALL, HINCRBY, HDEL: hồ sơ tài xế",
+   "intro": [
+    "Hash giống một đối tượng (hay một dòng trong bảng): một key chứa nhiều cặp `trường` → `giá trị`. Đọc, sửa từng trường được, không phải ghi lại cả đối tượng như khi lưu JSON trong string."
+   ],
+   "usecase": "Trong app gọi xe: hồ sơ tài xế (tên, xe, biển số, trạng thái, điểm), thông tin một chuyến đang chạy.",
+   "sections": [
+    {
+     "title": "Ghi và đọc",
+     "steps": [
+      {
+       "cmd": "HSET hoc:driver:1001 name \"Nguyễn Văn An\" vehicle \"VinFast VF 5\" rating 4.9 status available",
+       "note": "Ghi nhiều trường một lần. Trả về số trường mới tạo.",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "HGET hoc:driver:1001 name",
+       "note": "Một trường.",
+       "out": [
+        "\"Nguyễn Văn An\""
+       ]
+      },
+      {
+       "cmd": "HMGET hoc:driver:1001 name status plate",
+       "note": "Nhiều trường; trường không có trả (nil).",
+       "out": [
+        "1) \"Nguyễn Văn An\"\n2) \"available\"\n3) (nil)"
+       ]
+      },
+      {
+       "cmd": "HGETALL hoc:driver:1001",
+       "note": "Mọi trường: trường và giá trị xen kẽ.",
+       "out": [
+        "1) \"name\"\n2) \"Nguyễn Văn An\"\n3) \"vehicle\"\n4) \"VinFast VF 5\"\n5) \"rating\"\n6) \"4.9\"\n7) \"status\"\n8) \"available\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Sửa",
+     "steps": [
+      {
+       "cmd": "HSET hoc:driver:1001 status on_trip",
+       "note": "Trường đã có thì ghi đè: trả 0 (không tạo trường mới).",
+       "out": [
+        "(integer) 0"
+       ]
+      },
+      {
+       "cmd": "HINCRBY hoc:driver:1001 trips_today 1",
+       "note": "Tăng một trường số; chưa có thì coi là 0.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "HEXISTS hoc:driver:1001 plate",
+       "note": "Trường có tồn tại không (1/0).",
+       "out": [
+        "(integer) 0"
+       ]
+      },
+      {
+       "cmd": "HDEL hoc:driver:1001 rating",
+       "note": "Xoá trường.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "HLEN hoc:driver:1001",
+       "note": "Số trường.",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "HKEYS hoc:driver:1001",
+       "note": "Tên các trường (HVALS: các giá trị).",
+       "out": [
+        "1) \"name\"\n2) \"vehicle\"\n3) \"status\"\n4) \"trips_today\""
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "Hash có tối đa vài trăm trường nhỏ được Redis lưu rất gọn (encoding `listpack`): xem ở trang Key.",
+    "Mở `hoc:driver:1001` ở trang Key để sửa từng trường bằng giao diện."
+   ],
+   "cleanup": "DEL hoc:driver:1001"
+  },
+  {
+   "id": "list",
+   "icon": "list",
+   "title": "List: hàng đợi",
+   "summary": "RPUSH, LPOP, LRANGE, LMOVE, BLPOP: hàng đợi điều phối chuyến",
+   "intro": [
+    "List là danh sách có thứ tự, thêm bớt ở hai đầu rất nhanh. Đẩy vào một đầu, lấy ra ở đầu kia là có hàng đợi (FIFO); đẩy và lấy cùng một đầu là ngăn xếp (LIFO)."
+   ],
+   "usecase": "Trong app gọi xe: hàng đợi chuyến chờ điều phối, danh sách 20 địa điểm khách đi gần nhất (LPUSH rồi LTRIM).",
+   "sections": [
+    {
+     "title": "Đưa vào, lấy ra",
+     "steps": [
+      {
+       "cmd": "RPUSH hoc:queue:dispatch r1 r2 r3",
+       "note": "Thêm vào cuối (bên phải). Trả độ dài mới.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "LPUSH hoc:queue:dispatch r0",
+       "note": "Thêm vào đầu: chuyến ưu tiên chen lên trước.",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "LRANGE hoc:queue:dispatch 0 -1",
+       "note": "Xem từ vị trí 0 tới cuối (-1 là phần tử cuối, -2 là áp chót...).",
+       "out": [
+        "1) \"r0\"\n2) \"r1\"\n3) \"r2\"\n4) \"r3\""
+       ]
+      },
+      {
+       "cmd": "LLEN hoc:queue:dispatch",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "LPOP hoc:queue:dispatch",
+       "note": "Lấy và xoá phần tử đầu: RPUSH + LPOP là hàng đợi vào trước ra trước.",
+       "out": [
+        "\"r0\""
+       ]
+      },
+      {
+       "cmd": "LINDEX hoc:queue:dispatch 0",
+       "note": "Xem phần tử ở vị trí 0, không xoá.",
+       "out": [
+        "\"r1\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Xử lý an toàn",
+     "text": [
+      "Worker lấy chuyến bằng `LPOP` rồi chết giữa chừng thì chuyến mất. `LMOVE` chuyển phần tử sang list \"đang xử lý\" trong một bước; xong việc mới xoá khỏi đó."
+     ],
+     "steps": [
+      {
+       "cmd": "LMOVE hoc:queue:dispatch hoc:queue:processing LEFT RIGHT",
+       "note": "Lấy đầu hàng đợi, đưa vào cuối list đang xử lý.",
+       "out": [
+        "\"r1\""
+       ]
+      },
+      {
+       "cmd": "LRANGE hoc:queue:processing 0 -1",
+       "out": [
+        "1) \"r1\""
+       ]
+      },
+      {
+       "cmd": "LREM hoc:queue:processing 1 r1",
+       "note": "Xử lý xong: xoá 1 phần tử bằng r1.",
+       "out": [
+        "(integer) 1"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Chờ khi hàng đợi rỗng",
+     "text": [
+      "`BLPOP` chờ tới khi có phần tử hoặc hết thời gian. Worker không phải hỏi liên tục."
+     ],
+     "steps": [
+      {
+       "cmd": "BLPOP hoc:queue:empty 2",
+       "note": "Chờ tối đa 2 giây rồi trả (nil). Ở trang này lệnh chặn chờ tối đa 15 giây.",
+       "out": [
+        "(nil)"
+       ]
+      },
+      {
+       "cmd": "LPUSH hoc:recent:k20481 \"Ga Hà Nội\" \"Hồ Gươm\" \"Sân bay Nội Bài\"",
+       "note": "Địa điểm khách vừa đi, mới nhất ở đầu.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "LTRIM hoc:recent:k20481 0 1",
+       "note": "Chỉ giữ 2 phần tử đầu: danh sách \"gần đây\" không phình mãi.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "LRANGE hoc:recent:k20481 0 -1",
+       "out": [
+        "1) \"Sân bay Nội Bài\"\n2) \"Hồ Gươm\""
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:queue:dispatch hoc:queue:processing hoc:recent:k20481"
+  },
+  {
+   "id": "set",
+   "icon": "layers",
+   "title": "Set: tập hợp không trùng",
+   "summary": "SADD, SISMEMBER, SINTER: tài xế online trong một vùng",
+   "intro": [
+    "Set là tập hợp các chuỗi không trùng nhau, không có thứ tự. Kiểm tra một phần tử có trong tập không, lấy giao, hợp, hiệu của nhiều tập đều nhanh."
+   ],
+   "usecase": "Trong app gọi xe: tập tài xế đang online, tập tài xế đang ở sân bay; giao hai tập là tài xế online ở sân bay.",
+   "sections": [
+    {
+     "title": "Thêm, kiểm tra",
+     "steps": [
+      {
+       "cmd": "SADD hoc:drivers:online d1001 d1002 d1003",
+       "note": "Trả số phần tử mới thêm.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "SADD hoc:drivers:online d1002",
+       "note": "Đã có thì bỏ qua: 0.",
+       "out": [
+        "(integer) 0"
+       ]
+      },
+      {
+       "cmd": "SISMEMBER hoc:drivers:online d1002",
+       "note": "Có trong tập không (1/0).",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "SCARD hoc:drivers:online",
+       "note": "Số phần tử.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "SMEMBERS hoc:drivers:online",
+       "note": "Mọi phần tử. Thứ tự không đảm bảo.",
+       "vary": true,
+       "out": [
+        "1) \"d1001\"\n2) \"d1002\"\n3) \"d1003\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Phép toán tập hợp",
+     "steps": [
+      {
+       "cmd": "SADD hoc:zone:noi-bai d1002 d1004",
+       "note": "Tài xế đang ở sân bay Nội Bài.",
+       "out": [
+        "(integer) 2"
+       ]
+      },
+      {
+       "cmd": "SINTER hoc:drivers:online hoc:zone:noi-bai",
+       "note": "Giao: online VÀ ở sân bay.",
+       "out": [
+        "1) \"d1002\""
+       ]
+      },
+      {
+       "cmd": "SDIFF hoc:drivers:online hoc:zone:noi-bai",
+       "note": "Hiệu: online nhưng không ở sân bay.",
+       "vary": true,
+       "out": [
+        "1) \"d1003\"\n2) \"d1001\""
+       ]
+      },
+      {
+       "cmd": "SREM hoc:drivers:online d1003",
+       "note": "d1003 tắt app.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "SMISMEMBER hoc:drivers:online d1001 d1003",
+       "note": "Kiểm tra nhiều phần tử một lần.",
+       "out": [
+        "1) (integer) 1\n2) (integer) 0"
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:drivers:online hoc:zone:noi-bai"
+  },
+  {
+   "id": "zset",
+   "icon": "sort",
+   "title": "Sorted set: xếp hạng",
+   "summary": "ZADD, ZRANGE, ZINCRBY, ZRANK: điểm đánh giá tài xế",
+   "intro": [
+    "Sorted set giống set nhưng mỗi phần tử có một **điểm** (score, số thực). Phần tử luôn được giữ theo thứ tự điểm: lấy top N, lấy theo khoảng điểm, biết hạng của một phần tử đều nhanh."
+   ],
+   "usecase": "Trong app gọi xe: bảng xếp hạng tài xế theo điểm đánh giá, chuyến xe theo thời điểm đặt (điểm = timestamp), vị trí tài xế (bài GEO).",
+   "sections": [
+    {
+     "title": "Thêm và xếp hạng",
+     "steps": [
+      {
+       "cmd": "ZADD hoc:rating 4.92 d1001 4.75 d1002 4.98 d1003",
+       "note": "Cặp điểm, phần tử.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "ZRANGE hoc:rating 0 -1 WITHSCORES",
+       "note": "Thấp tới cao, kèm điểm.",
+       "out": [
+        "1) \"d1002\"\n2) \"4.75\"\n3) \"d1001\"\n4) \"4.92\"\n5) \"d1003\"\n6) \"4.98\""
+       ]
+      },
+      {
+       "cmd": "ZRANGE hoc:rating 0 1 REV WITHSCORES",
+       "note": "`REV`: cao tới thấp. Lấy 2 người đầu bảng.",
+       "out": [
+        "1) \"d1003\"\n2) \"4.98\"\n3) \"d1001\"\n4) \"4.92\""
+       ]
+      },
+      {
+       "cmd": "ZSCORE hoc:rating d1001",
+       "note": "Điểm của một phần tử.",
+       "out": [
+        "\"4.92\""
+       ]
+      },
+      {
+       "cmd": "ZREVRANK hoc:rating d1001",
+       "note": "Hạng tính từ cao xuống, bắt đầu từ 0.",
+       "out": [
+        "(integer) 1"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Sửa điểm, lọc theo điểm",
+     "steps": [
+      {
+       "cmd": "ZINCRBY hoc:rating 0.1 d1002",
+       "note": "Cộng điểm, trả điểm mới.",
+       "out": [
+        "\"4.85\""
+       ]
+      },
+      {
+       "cmd": "ZRANGE hoc:rating 4.9 5 BYSCORE WITHSCORES",
+       "note": "`BYSCORE`: những phần tử có điểm từ 4.9 tới 5.",
+       "out": [
+        "1) \"d1001\"\n2) \"4.92\"\n3) \"d1003\"\n4) \"4.98\""
+       ]
+      },
+      {
+       "cmd": "ZCOUNT hoc:rating 4.9 +inf",
+       "note": "Đếm theo khoảng điểm (`+inf` là vô cùng).",
+       "out": [
+        "(integer) 2"
+       ]
+      },
+      {
+       "cmd": "ZREM hoc:rating d1002",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "ZCARD hoc:rating",
+       "out": [
+        "(integer) 2"
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:rating"
+  },
+  {
+   "id": "geo",
+   "icon": "target",
+   "title": "GEO: tìm tài xế gần nhất",
+   "summary": "GEOADD, GEODIST, GEOSEARCH theo bán kính",
+   "intro": [
+    "Redis lưu toạ độ (kinh độ, vĩ độ) và tìm các điểm trong một bán kính hay một hình chữ nhật. Bên dưới, GEO là một sorted set: điểm là mã geohash của toạ độ."
+   ],
+   "usecase": "Trong app gọi xe: mỗi tài xế gửi vị trí vài giây một lần (GEOADD ghi đè vị trí cũ); khách đặt xe thì tìm tài xế gần điểm đón nhất.",
+   "sections": [
+    {
+     "title": "Ghi vị trí",
+     "text": [
+      "Thứ tự là **kinh độ trước, vĩ độ sau** (Hà Nội: kinh độ khoảng 105.8, vĩ độ khoảng 21.0)."
+     ],
+     "steps": [
+      {
+       "cmd": "GEOADD hoc:drivers:geo 105.8522 21.0287 d1001 105.8412 21.0245 d1002 105.7781 21.0283 d1003",
+       "note": "Ba tài xế: ở Hồ Gươm, ở Ga Hà Nội, ở Bến xe Mỹ Đình.",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "GEOPOS hoc:drivers:geo d1001",
+       "note": "Đọc lại toạ độ (lệch rất nhỏ do mã hoá geohash).",
+       "out": [
+        "1) 1) \"105.85220128297806\"\n   2) \"21.028699428574463\""
+       ]
+      },
+      {
+       "cmd": "GEODIST hoc:drivers:geo d1001 d2002 km",
+       "note": "Phần tử không có: (nil).",
+       "out": [
+        "(nil)"
+       ]
+      },
+      {
+       "cmd": "GEODIST hoc:drivers:geo d1001 d1002 km",
+       "note": "Khoảng cách đường chim bay, đơn vị m, km, mi, ft.",
+       "out": [
+        "\"1.2341\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Tìm quanh điểm đón",
+     "text": [
+      "Khách đứng ở Nhà hát Lớn (105.8577, 21.0243)."
+     ],
+     "steps": [
+      {
+       "cmd": "GEOSEARCH hoc:drivers:geo FROMLONLAT 105.8577 21.0243 BYRADIUS 3 km ASC WITHDIST",
+       "note": "Tài xế trong bán kính 3 km, gần trước, kèm khoảng cách (km).",
+       "out": [
+        "1) 1) \"d1001\"\n   2) \"0.7519\"\n2) 1) \"d1002\"\n   2) \"1.7133\""
+       ]
+      },
+      {
+       "cmd": "GEOSEARCH hoc:drivers:geo FROMLONLAT 105.8577 21.0243 BYRADIUS 10 km ASC COUNT 1",
+       "note": "Chỉ lấy người gần nhất.",
+       "out": [
+        "1) \"d1001\""
+       ]
+      },
+      {
+       "cmd": "GEOSEARCH hoc:drivers:geo FROMMEMBER d1001 BYBOX 4 4 km ASC",
+       "note": "Quanh một tài xế khác, trong hình vuông 4 × 4 km.",
+       "out": [
+        "1) \"d1001\"\n2) \"d1002\""
+       ]
+      },
+      {
+       "cmd": "TYPE hoc:drivers:geo",
+       "note": "GEO là sorted set: mở key này ở trang Key sẽ thấy cột toạ độ, bấm để mở bản đồ.",
+       "out": [
+        "zset"
+       ]
+      },
+      {
+       "cmd": "ZREM hoc:drivers:geo d1003",
+       "note": "Tài xế tắt app: xoá như sorted set.",
+       "out": [
+        "(integer) 1"
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "Tìm theo vùng hình đa giác (geofence: sân bay, phường) thì dùng Redis Query Engine với trường `GEOSHAPE`: xem bài Tìm kiếm."
+   ],
+   "cleanup": "DEL hoc:drivers:geo"
+  },
+  {
+   "id": "stream",
+   "icon": "activity",
+   "title": "Stream: dòng sự kiện",
+   "summary": "XADD, XRANGE, nhóm consumer XREADGROUP/XACK",
+   "intro": [
+    "Stream là nhật ký chỉ ghi thêm: mỗi bản ghi có một ID tăng dần (`mili-giây-thứ-tự`) và nhiều cặp trường giá trị. Nhiều nơi cùng đọc được; **nhóm consumer** chia bản ghi cho nhiều worker và nhớ ai đã xử lý xong. Giống Kafka thu nhỏ trong Redis."
+   ],
+   "usecase": "Trong app gọi xe: sự kiện của chuyến (đặt, nhận, đón, hoàn thành) cho các dịch vụ tính tiền, thông báo, thống kê cùng đọc.",
+   "sections": [
+    {
+     "title": "Ghi và đọc",
+     "steps": [
+      {
+       "cmd": "XADD hoc:rides:events * ride r1 event requested",
+       "note": "`*`: Redis tự sinh ID theo giờ máy chủ. Trả về ID.",
+       "vary": true,
+       "out": [
+        "\"1796320682995-0\""
+       ]
+      },
+      {
+       "cmd": "XADD hoc:rides:events * ride r1 event accepted driver d1001",
+       "vary": true,
+       "out": [
+        "\"1796320682998-0\""
+       ]
+      },
+      {
+       "cmd": "XADD hoc:rides:events * ride r1 event completed fare 52000",
+       "vary": true,
+       "out": [
+        "\"1796320683001-0\""
+       ]
+      },
+      {
+       "cmd": "XLEN hoc:rides:events",
+       "out": [
+        "(integer) 3"
+       ]
+      },
+      {
+       "cmd": "XRANGE hoc:rides:events - + COUNT 2",
+       "note": "Từ cũ nhất (`-`) tới mới nhất (`+`), tối đa 2 bản ghi.",
+       "vary": true,
+       "out": [
+        "1) 1) \"1796320682995-0\"\n   2) 1) \"ride\"\n      2) \"r1\"\n      3) \"event\"\n      4) \"requested\"\n2) 1) \"1796320682998-0\"\n   2) 1) \"ride\"\n      2) \"r1\"\n      3) \"event\"\n      4) \"accepted\"\n      5) \"driver\"\n      6) \"d1001\""
+       ]
+      },
+      {
+       "cmd": "XREVRANGE hoc:rides:events + - COUNT 1",
+       "note": "Bản ghi mới nhất.",
+       "vary": true,
+       "out": [
+        "1) 1) \"1796320683001-0\"\n   2) 1) \"ride\"\n      2) \"r1\"\n      3) \"event\"\n      4) \"completed\"\n      5) \"fare\"\n      6) \"52000\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Nhóm consumer",
+     "text": [
+      "Dịch vụ tính tiền tạo nhóm `billing`. Mỗi worker trong nhóm nhận những bản ghi chưa ai nhận (`>`); xong việc thì `XACK`. Bản ghi đã nhận mà chưa ack nằm trong danh sách chờ (pending), worker khác nhận lại được nếu worker đầu chết."
+     ],
+     "steps": [
+      {
+       "cmd": "XGROUP CREATE hoc:rides:events billing 0",
+       "note": "Tạo nhóm, đọc từ đầu stream (`0`; dùng `$` để chỉ đọc bản ghi mới).",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "XREADGROUP GROUP billing worker-1 COUNT 2 STREAMS hoc:rides:events >",
+       "note": "worker-1 nhận 2 bản ghi.",
+       "vary": true,
+       "out": [
+        "1) 1) \"hoc:rides:events\"\n   2) 1) 1) \"1796320682995-0\"\n         2) 1) \"ride\"\n            2) \"r1\"\n            3) \"event\"\n            4) \"requested\"\n      2) 1) \"1796320682998-0\"\n         2) 1) \"ride\"\n            2) \"r1\"\n            3) \"event\"\n            4) \"accepted\"\n            5) \"driver\"\n…"
+       ]
+      },
+      {
+       "cmd": "XPENDING hoc:rides:events billing",
+       "note": "Số bản ghi đã nhận chưa ack, ID nhỏ nhất, lớn nhất, theo từng worker.",
+       "vary": true,
+       "out": [
+        "1) (integer) 2\n2) \"1796320682995-0\"\n3) \"1796320682998-0\"\n4) 1) 1) \"worker-1\"\n      2) \"2\""
+       ]
+      },
+      {
+       "cmd": "XACK hoc:rides:events billing <ID>",
+       "note": "Thay `<ID>` bằng một ID ở kết quả XREADGROUP rồi Enter.",
+       "edit": true
+      },
+      {
+       "cmd": "XINFO GROUPS hoc:rides:events",
+       "note": "Thông tin các nhóm: số consumer, số pending, ID đã giao gần nhất.",
+       "vary": true,
+       "out": [
+        "1)  1) \"name\"\n    2) \"billing\"\n    3) \"consumers\"\n    4) (integer) 1\n    5) \"pending\"\n    6) (integer) 2\n    7) \"last-delivered-id\"\n    8) \"1796320682998-0\"\n    9) \"entries-read\"\n   10) (integer) 2\n   11) \"lag\"\n   12) (integer) 1"
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "`XADD ... MAXLEN ~ 10000 * ...` giữ stream khoảng 10.000 bản ghi gần nhất.",
+    "Trang Key hiện stream mới nhất trước, kèm giờ tạo của từng bản ghi."
+   ],
+   "cleanup": "DEL hoc:rides:events"
+  },
+  {
+   "id": "json",
+   "icon": "braces",
+   "title": "JSON: tài liệu lồng nhau",
+   "summary": "JSON.SET, JSON.GET theo đường dẫn, JSON.ARRAPPEND (module RedisJSON)",
+   "intro": [
+    "Module JSON (có sẵn trong Redis 8) lưu một tài liệu JSON và sửa được từng phần qua đường dẫn JSONPath (`$` là gốc, `$.location.lat` là một trường lồng). Không phải đọc cả tài liệu, sửa rồi ghi lại."
+   ],
+   "usecase": "Trong app gọi xe: thông tin một địa điểm (tên, loại, toạ độ, các cổng đón), cấu hình giá theo thành phố.",
+   "sections": [
+    {
+     "title": "Ghi và đọc",
+     "steps": [
+      {
+       "cmd": "JSON.SET hoc:poi:ga-ha-noi $ '{\"name\":\"Ga Hà Nội\",\"kind\":\"Ga tàu\",\"location\":{\"lon\":105.8412,\"lat\":21.0245},\"gates\":[\"Cổng chính\"]}'",
+       "note": "JSON đặt trong dấu nháy đơn để giữ nguyên các dấu ngoặc kép bên trong.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "JSON.GET hoc:poi:ga-ha-noi",
+       "note": "Cả tài liệu.",
+       "out": [
+        "\"{\\\"name\\\":\\\"Ga Hà Nội\\\",\\\"kind\\\":\\\"Ga tàu\\\",\\\"location\\\":{\\\"lon\\\":105.8412,\\\"lat\\\":21.0245},\\\"gates\\\":[\\\"Cổng chính\\\"]}\""
+       ]
+      },
+      {
+       "cmd": "JSON.GET hoc:poi:ga-ha-noi $.name $.location.lat",
+       "note": "Nhiều đường dẫn: trả một object, mỗi đường dẫn một mảng kết quả (thứ tự các đường dẫn không cố định).",
+       "vary": true,
+       "out": [
+        "\"{\\\"$.name\\\":[\\\"Ga Hà Nội\\\"],\\\"$.location.lat\\\":[21.0245]}\""
+       ]
+      },
+      {
+       "cmd": "JSON.OBJKEYS hoc:poi:ga-ha-noi",
+       "note": "Tên các trường ở gốc.",
+       "out": [
+        "1) \"name\"\n2) \"kind\"\n3) \"location\"\n4) \"gates\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Sửa từng phần",
+     "steps": [
+      {
+       "cmd": "JSON.SET hoc:poi:ga-ha-noi $.kind '\"Ga đường sắt\"'",
+       "note": "Giá trị mới cũng là JSON: chuỗi phải có ngoặc kép.",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "JSON.ARRAPPEND hoc:poi:ga-ha-noi $.gates '\"Cổng Trần Quý Cáp\"'",
+       "note": "Thêm vào mảng, trả độ dài mới.",
+       "out": [
+        "1) (integer) 2"
+       ]
+      },
+      {
+       "cmd": "JSON.NUMINCRBY hoc:poi:ga-ha-noi $.visits 1",
+       "note": "Trường chưa có: không tăng được gì, kết quả là mảng rỗng.",
+       "out": [
+        "\"[]\""
+       ]
+      },
+      {
+       "cmd": "JSON.SET hoc:poi:ga-ha-noi $.visits 0",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "JSON.NUMINCRBY hoc:poi:ga-ha-noi $.visits 1",
+       "note": "Giờ đã có trường: tăng lên 1.",
+       "out": [
+        "\"[1]\""
+       ]
+      },
+      {
+       "cmd": "JSON.DEL hoc:poi:ga-ha-noi $.gates[0]",
+       "note": "Xoá phần tử đầu của mảng.",
+       "out": [
+        "(integer) 1"
+       ]
+      },
+      {
+       "cmd": "JSON.GET hoc:poi:ga-ha-noi $.gates",
+       "out": [
+        "\"[[\\\"Cổng Trần Quý Cáp\\\"]]\""
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:poi:ga-ha-noi"
+  },
+  {
+   "id": "tim-kiem",
+   "icon": "search",
+   "title": "Tìm kiếm: Redis Query Engine",
+   "db": 0,
+   "summary": "FT.CREATE, FT.SEARCH theo chữ, số, GEO, geofence GEOSHAPE",
+   "intro": [
+    "Query Engine (module search, có sẵn trong Redis 8) đánh chỉ mục các hash hoặc tài liệu JSON có cùng tiền tố key, rồi tìm theo chữ, số, tag, toạ độ, hình. Ghi hash như bình thường, chỉ mục tự cập nhật.",
+    "Query Engine chỉ đánh chỉ mục **database 0**: tạo chỉ mục ở database khác thì Redis báo `Cannot create index on db != 0`. Bài này chạy trên db0; mọi key vẫn có tiền tố `hoc:` và phần Dọn dẹp xoá cả chỉ mục lẫn key."
+   ],
+   "usecase": "Trong app gọi xe: tìm tài xế Taxi điểm cao quanh điểm đón; hỏi \"điểm này nằm trong geofence nào\" (sân bay, phường) bằng trường GEOSHAPE.",
+   "sections": [
+    {
+     "title": "Chỉ mục tài xế",
+     "steps": [
+      {
+       "cmd": "HSET hoc:sd:1001 name \"Nguyễn Văn An\" service Taxi rating 4.9 loc \"105.8522,21.0287\"",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "HSET hoc:sd:1002 name \"Trần Minh Châu\" service Bike rating 4.7 loc \"105.8412,21.0245\"",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "HSET hoc:sd:1003 name \"Lê Quốc Bảo\" service Taxi rating 4.6 loc \"105.7781,21.0283\"",
+       "out": [
+        "(integer) 4"
+       ]
+      },
+      {
+       "cmd": "FT.CREATE hoc:idx:drivers ON HASH PREFIX 1 hoc:sd: SCHEMA name TEXT service TAG rating NUMERIC SORTABLE loc GEO",
+       "note": "Chỉ mục mọi hash có key bắt đầu bằng `hoc:sd:`. Trường GEO ghi dạng \"kinh độ,vĩ độ\".",
+       "out": [
+        "OK"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Truy vấn",
+     "steps": [
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"@service:{Taxi}\" RETURN 2 name rating SORTBY rating DESC",
+       "note": "Tag: lọc đúng giá trị. Kết quả: tổng số, rồi từng key kèm các trường.",
+       "out": [
+        "1) (integer) 2\n2) \"hoc:sd:1001\"\n3) 1) \"rating\"\n   2) \"4.9\"\n   3) \"name\"\n   4) \"Nguyễn Văn An\"\n4) \"hoc:sd:1003\"\n5) 1) \"rating\"\n   2) \"4.6\"\n   3) \"name\"\n   4) \"Lê Quốc Bảo\""
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"@rating:[4.7 +inf]\" RETURN 1 name SORTBY rating DESC",
+       "note": "Khoảng số.",
+       "out": [
+        "1) (integer) 2\n2) \"hoc:sd:1001\"\n3) 1) \"name\"\n   2) \"Nguyễn Văn An\"\n4) \"hoc:sd:1002\"\n5) 1) \"name\"\n   2) \"Trần Minh Châu\""
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"@service:{Taxi} @loc:[105.8577 21.0243 3 km]\" RETURN 1 name",
+       "note": "Kết hợp: Taxi trong 3 km quanh Nhà hát Lớn.",
+       "out": [
+        "1) (integer) 1\n2) \"hoc:sd:1001\"\n3) 1) \"name\"\n   2) \"Nguyễn Văn An\""
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"bảo\" RETURN 1 name",
+       "note": "Tìm chữ trong trường TEXT, không phân biệt hoa thường.",
+       "out": [
+        "1) (integer) 1\n2) \"hoc:sd:1003\"\n3) 1) \"name\"\n   2) \"Lê Quốc Bảo\""
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"bao\" RETURN 1 name",
+       "note": "Gõ không dấu thì không khớp: Query Engine không bỏ dấu tiếng Việt (Elasticsearch làm được nhờ bộ lọc asciifolding).",
+       "out": [
+        "1) (integer) 0"
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:drivers \"%quoc%\" RETURN 1 name",
+       "note": "`%từ%` cho phép sai một ký tự, nên thiếu một dấu vẫn ra \"Quốc\".",
+       "out": [
+        "1) (integer) 1\n2) \"hoc:sd:1003\"\n3) 1) \"name\"\n   2) \"Lê Quốc Bảo\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Điểm này thuộc geofence nào",
+     "text": [
+      "Trường `GEOSHAPE` lưu đa giác dạng WKT. `CONTAINS` tìm những vùng chứa một điểm: đúng câu hỏi \"xe đang ở sân bay nào, phường nào\"."
+     ],
+     "steps": [
+      {
+       "cmd": "FT.CREATE hoc:idx:gf ON HASH PREFIX 1 hoc:gf: SCHEMA name TEXT shape GEOSHAPE SPHERICAL",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "HSET hoc:gf:ho-guom name \"Hồ Gươm\" shape \"POLYGON((105.851 21.027, 105.854 21.027, 105.854 21.030, 105.851 21.030, 105.851 21.027))\"",
+       "out": [
+        "(integer) 2"
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:gf \"@shape:[CONTAINS $p]\" PARAMS 2 p \"POINT(105.8525 21.0285)\" RETURN 1 name DIALECT 3",
+       "note": "Điểm nằm trong Hồ Gươm. DIALECT 3 trả các trường dạng JSON.",
+       "out": [
+        "1) (integer) 1\n2) \"hoc:gf:ho-guom\"\n3) 1) \"name\"\n   2) \"Hồ Gươm\""
+       ]
+      },
+      {
+       "cmd": "FT.SEARCH hoc:idx:gf \"@shape:[CONTAINS $p]\" PARAMS 2 p \"POINT(105.8412 21.0245)\" RETURN 1 name DIALECT 3",
+       "note": "Ga Hà Nội không nằm trong vùng nào: tổng 0.",
+       "out": [
+        "1) (integer) 0"
+       ]
+      }
+     ]
+    }
+   ],
+   "tips": [
+    "`FT._LIST` liệt kê các chỉ mục, `FT.INFO <tên>` xem chi tiết.",
+    "`FT.DROPINDEX <tên> DD` xoá chỉ mục cùng mọi tài liệu của nó (DD = delete documents)."
+   ],
+   "cleanup": "FT.DROPINDEX hoc:idx:drivers DD\nFT.DROPINDEX hoc:idx:gf DD"
+  },
+  {
+   "id": "giao-dich",
+   "icon": "shield",
+   "title": "Giao dịch, script, pub/sub",
+   "summary": "MULTI/EXEC, EVAL (Lua), PUBLISH",
+   "intro": [
+    "Mỗi lệnh Redis tự nó đã nguyên khối. Muốn nhiều lệnh chạy liền một mạch, không lệnh của client khác chen vào giữa, thì dùng giao dịch `MULTI` … `EXEC` hoặc script Lua."
+   ],
+   "sections": [
+    {
+     "title": "MULTI … EXEC",
+     "text": [
+      "Sau `MULTI`, các lệnh được xếp hàng (trả `QUEUED`); `EXEC` chạy tất cả một lượt. Trong CLI của trang, gõ nhiều dòng bằng `Shift+Enter` để chúng chạy trên cùng một kết nối. Bấm Chạy ở ví dụ dưới là chạy cả 4 dòng."
+     ],
+     "steps": [
+      {
+       "cmd": "MULTI\nHINCRBY hoc:wallet:d1001 balance 52000\nHINCRBY hoc:wallet:d1001 trips 1\nEXEC",
+       "note": "Cộng tiền chuyến và số chuyến cho tài xế trong một giao dịch. EXEC trả kết quả từng lệnh.",
+       "out": [
+        "OK",
+        "QUEUED",
+        "QUEUED",
+        "1) (integer) 52000\n2) (integer) 1"
+       ]
+      },
+      {
+       "cmd": "HGETALL hoc:wallet:d1001",
+       "out": [
+        "1) \"balance\"\n2) \"52000\"\n3) \"trips\"\n4) \"1\""
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Script Lua",
+     "text": [
+      "`EVAL` chạy một đoạn Lua ngay trên server, nguyên khối. Dùng khi cần đọc rồi quyết định ghi (giao dịch MULTI không làm được vì không đọc được giữa chừng). `KEYS[1]` là key truyền vào, `ARGV[1]` là tham số."
+     ],
+     "steps": [
+      {
+       "cmd": "SET hoc:seats:limo-01 2",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "EVAL \"local n = tonumber(redis.call('GET', KEYS[1])) if n and n > 0 then return redis.call('DECR', KEYS[1]) end return -1\" 1 hoc:seats:limo-01",
+       "note": "Giữ một chỗ trên xe Limo nếu còn chỗ: còn thì trả số chỗ còn lại, hết thì -1. Chạy 3 lần để thấy -1.",
+       "out": [
+        "(integer) 1"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Pub/Sub",
+     "text": [
+      "`PUBLISH` gửi tin tới những ai đang `SUBSCRIBE` kênh đó, không lưu lại (ai không nghe thì mất). Cần lưu và đọc lại thì dùng stream. `SUBSCRIBE` giữ kết nối mở nên không chạy trong trang này: thử bằng `redis-cli` ở terminal."
+     ],
+     "steps": [
+      {
+       "cmd": "PUBLISH hoc:ride:r1:updates \"Tài xế đang tới, còn 3 phút\"",
+       "note": "Trả số client đang nghe kênh (0 nếu chưa ai SUBSCRIBE).",
+       "out": [
+        "(integer) 0"
+       ]
+      },
+      {
+       "cmd": "PUBSUB CHANNELS hoc:*",
+       "note": "Các kênh đang có người nghe.",
+       "vary": true,
+       "out": [
+        "(empty array)"
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:wallet:d1001 hoc:seats:limo-01"
+  },
+  {
+   "id": "van-hanh",
+   "icon": "server",
+   "title": "Theo dõi và an toàn",
+   "summary": "INFO, MEMORY USAGE, SLOWLOG, CLIENT LIST; lệnh cần tránh",
+   "intro": [
+    "Vài lệnh để biết Redis đang thế nào, và những lệnh nên tránh trên Redis có dữ liệu thật. Trang Tổng quan của redis-ui hiện sẵn phần lớn các số này."
+   ],
+   "sections": [
+    {
+     "title": "Xem tình trạng",
+     "steps": [
+      {
+       "cmd": "INFO server",
+       "note": "Phiên bản, thời gian chạy, hệ điều hành. `INFO` không tham số: mọi phần.",
+       "vary": true,
+       "out": [
+        "# Server\nredis_version:8.12.0\nredis_git_sha1:00000000\nredis_git_dirty:1\nredis_build_id:15df68584e68fd8\nredis_mode:standalone\nos:Linux 5.14.0-687.52.1.el9_8.x86_64 x86_64\narch_bits:64\nmonotonic_clock:X86 TSC @ 3693 ticks/us\nmultiplexing_api:epoll\natomicvar_api:c11-builtin\ngcc_version:14.2.0\n…"
+       ]
+      },
+      {
+       "cmd": "INFO memory",
+       "note": "Bộ nhớ: `used_memory_human`, `maxmemory_human`, `maxmemory_policy`.",
+       "vary": true,
+       "out": [
+        "# Memory\nused_memory:4510296\nused_memory_human:4.30M\nused_memory_rss:38834176\nused_memory_rss_human:37.04M\nused_memory_peak:4850776\nused_memory_peak_human:4.63M\nused_memory_peak_time:1796320629\nused_memory_peak_perc:92.98%\nused_memory_overhead:1582296\nused_memory_startup:1487480\nused_memory_dataset:2928000\n…"
+       ]
+      },
+      {
+       "cmd": "CONFIG GET maxmemory*",
+       "note": "Giới hạn bộ nhớ và cách xử lý khi đầy.",
+       "vary": true,
+       "out": [
+        " 1) \"maxmemory-clients\"\n 2) \"0\"\n 3) \"maxmemory-policy\"\n 4) \"noeviction\"\n 5) \"maxmemory-eviction-tenacity\"\n 6) \"10\"\n 7) \"maxmemory-samples\"\n 8) \"5\"\n 9) \"maxmemory\"\n10) \"268435456\""
+       ]
+      },
+      {
+       "cmd": "SET hoc:mem \"Xin chào Hà Nội\"",
+       "out": [
+        "OK"
+       ]
+      },
+      {
+       "cmd": "MEMORY USAGE hoc:mem",
+       "note": "Số byte key chiếm (cả phần quản lý của Redis).",
+       "vary": true,
+       "out": [
+        "(integer) 56"
+       ]
+      },
+      {
+       "cmd": "OBJECT ENCODING hoc:mem",
+       "note": "Cách Redis lưu bên trong (embstr, int, listpack...).",
+       "out": [
+        "\"embstr\""
+       ]
+      },
+      {
+       "cmd": "SLOWLOG GET 5",
+       "note": "5 lệnh chậm gần nhất.",
+       "vary": true,
+       "out": [
+        "(empty array)"
+       ]
+      },
+      {
+       "cmd": "CLIENT LIST",
+       "note": "Các kết nối đang mở.",
+       "vary": true,
+       "out": [
+        "id=4756 addr=10.244.0.1:2648 laddr=10.244.0.17:6379 fd=23 name=redis-ui age=3 idle=0 flags=N db=15 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=1024 rbp=15 obl=0 …\nid=4878 addr=10.244.0.1:49417 laddr=10.244.0.17:6379 fd=24 name=redis-ui age=0 idle=0 flags=N db=0 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=16384 rbp=0 obl=0 …\nid=4913 addr=10.244.0.1:45397 laddr=10.244.0.17:6379 fd=25 name=redis-ui age=0 idle=0 flags=N db=15 sub=0 psub=0 ssub=0 multi=-1 watch=0 qbuf=26 qbuf-free=20448 argv-mem=10 multi-mem=0 rbs=16384 rbp=1…"
+       ]
+      }
+     ]
+    },
+    {
+     "title": "Nên tránh trên Redis thật",
+     "text": [
+      "`KEYS *`: duyệt mọi key trong một lệnh, chặn Redis khi có nhiều key. Dùng `SCAN`.",
+      "`FLUSHDB` / `FLUSHALL`: xoá sạch database / mọi database, không hoàn tác.",
+      "`HGETALL`, `SMEMBERS`, `LRANGE 0 -1` trên key có hàng triệu phần tử: trả về quá nhiều. Dùng `HSCAN`, `SSCAN`, `LRANGE` theo trang.",
+      "`DEL` key rất lớn: dùng `UNLINK` để giải phóng ở nền.",
+      "Bật chế độ \"Chỉ đọc\" trong cấu hình kết nối khi chỉ cần xem: trang chặn mọi lệnh ghi."
+     ],
+     "steps": [
+      {
+       "cmd": "HSCAN hoc:big 0 COUNT 100",
+       "note": "Duyệt hash theo đợt, như SCAN cho key (key không có: con trỏ 0, danh sách rỗng).",
+       "out": [
+        "1) \"0\"\n2) (empty array)"
+       ]
+      }
+     ]
+    }
+   ],
+   "cleanup": "DEL hoc:mem"
+  },
+  {
+   "id": "tra-nhanh",
+   "icon": "list",
+   "title": "Bảng tra nhanh",
+   "summary": "Các lệnh hay dùng nhất, theo kiểu dữ liệu",
+   "intro": [
+    "Trong CLI, gõ tên lệnh là dòng dưới ô gõ hiện cú pháp đầy đủ và mô tả (lấy từ chính Redis đang kết nối); `Tab` để gợi ý tên lệnh."
+   ],
+   "cheatsheet": [
+    {
+     "group": "Chung",
+     "items": [
+      [
+       "PING",
+       "Kiểm tra kết nối"
+      ],
+      [
+       "SELECT n",
+       "Chọn database"
+      ],
+      [
+       "SCAN 0 MATCH p* COUNT 100",
+       "Tìm key theo đợt"
+      ],
+      [
+       "TYPE key",
+       "Kiểu dữ liệu"
+      ],
+      [
+       "EXISTS key",
+       "Có tồn tại không"
+      ],
+      [
+       "DEL / UNLINK key",
+       "Xoá"
+      ],
+      [
+       "RENAME key mới",
+       "Đổi tên"
+      ],
+      [
+       "EXPIRE key giây / TTL key / PERSIST key",
+       "Hạn dùng"
+      ],
+      [
+       "DBSIZE",
+       "Số key"
+      ]
+     ]
+    },
+    {
+     "group": "String",
+     "items": [
+      [
+       "SET key v [EX s] [NX]",
+       "Ghi (có hạn, chỉ khi chưa có)"
+      ],
+      [
+       "GET key",
+       "Đọc"
+      ],
+      [
+       "INCR / INCRBY / DECR",
+       "Bộ đếm"
+      ],
+      [
+       "MSET / MGET",
+       "Nhiều key"
+      ],
+      [
+       "GETDEL key",
+       "Đọc rồi xoá"
+      ]
+     ]
+    },
+    {
+     "group": "Hash",
+     "items": [
+      [
+       "HSET key f v [f v ...]",
+       "Ghi trường"
+      ],
+      [
+       "HGET / HMGET / HGETALL",
+       "Đọc"
+      ],
+      [
+       "HINCRBY key f n",
+       "Tăng trường số"
+      ],
+      [
+       "HDEL key f",
+       "Xoá trường"
+      ],
+      [
+       "HLEN / HKEYS / HVALS",
+       "Đếm, tên, giá trị"
+      ]
+     ]
+    },
+    {
+     "group": "List",
+     "items": [
+      [
+       "LPUSH / RPUSH key v ...",
+       "Thêm đầu / cuối"
+      ],
+      [
+       "LPOP / RPOP key",
+       "Lấy đầu / cuối"
+      ],
+      [
+       "LRANGE key 0 -1",
+       "Xem"
+      ],
+      [
+       "LMOVE src dst LEFT RIGHT",
+       "Chuyển an toàn"
+      ],
+      [
+       "BLPOP key giây",
+       "Chờ phần tử"
+      ],
+      [
+       "LTRIM key 0 99",
+       "Giữ 100 phần tử đầu"
+      ]
+     ]
+    },
+    {
+     "group": "Set",
+     "items": [
+      [
+       "SADD / SREM key m ...",
+       "Thêm / bớt"
+      ],
+      [
+       "SISMEMBER key m",
+       "Có trong tập không"
+      ],
+      [
+       "SMEMBERS / SCARD",
+       "Mọi phần tử / số phần tử"
+      ],
+      [
+       "SINTER / SUNION / SDIFF",
+       "Giao, hợp, hiệu"
+      ]
+     ]
+    },
+    {
+     "group": "Sorted set",
+     "items": [
+      [
+       "ZADD key điểm m ...",
+       "Thêm với điểm"
+      ],
+      [
+       "ZRANGE key 0 9 REV WITHSCORES",
+       "Top 10"
+      ],
+      [
+       "ZRANGE key a b BYSCORE",
+       "Theo khoảng điểm"
+      ],
+      [
+       "ZINCRBY key n m",
+       "Cộng điểm"
+      ],
+      [
+       "ZSCORE / ZRANK / ZREVRANK",
+       "Điểm, hạng"
+      ]
+     ]
+    },
+    {
+     "group": "GEO",
+     "items": [
+      [
+       "GEOADD key lon lat m ...",
+       "Ghi vị trí"
+      ],
+      [
+       "GEOSEARCH key FROMLONLAT lon lat BYRADIUS 3 km ASC",
+       "Tìm quanh điểm"
+      ],
+      [
+       "GEODIST key a b km",
+       "Khoảng cách"
+      ],
+      [
+       "GEOPOS key m",
+       "Toạ độ"
+      ]
+     ]
+    },
+    {
+     "group": "Stream",
+     "items": [
+      [
+       "XADD key * f v ...",
+       "Ghi sự kiện"
+      ],
+      [
+       "XRANGE key - + COUNT n",
+       "Đọc"
+      ],
+      [
+       "XGROUP CREATE key nhóm 0",
+       "Tạo nhóm consumer"
+      ],
+      [
+       "XREADGROUP GROUP nhóm worker STREAMS key >",
+       "Nhận việc"
+      ],
+      [
+       "XACK key nhóm id",
+       "Báo xong"
+      ]
+     ]
+    },
+    {
+     "group": "Theo dõi",
+     "items": [
+      [
+       "INFO [phần]",
+       "Tình trạng server"
+      ],
+      [
+       "MEMORY USAGE key",
+       "Bộ nhớ của key"
+      ],
+      [
+       "SLOWLOG GET 10",
+       "Lệnh chậm"
+      ],
+      [
+       "CLIENT LIST",
+       "Kết nối"
+      ],
+      [
+       "COMMAND DOCS lệnh",
+       "Tài liệu một lệnh"
+      ]
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Redis UI</title>
+  <script>
+    // Theme before the first paint: the choice saved by the toggle, else the system setting.
+    try { const t = JSON.parse(localStorage.getItem("ru-theme")); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <nav class="rail" id="rail" aria-label="Điều hướng"></nav>
+  <div class="main">
+    <header class="topbar" id="topbar"></header>
+    <main id="views"></main>
+  </div>
+</div>
+<script type="module" src="/static/js/app.js"></script>
+</body>
+</html>

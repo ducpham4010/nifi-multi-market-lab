@@ -1,0 +1,10 @@
+# GitFlow pipeline from the shared pipeline-build-k8s component (ci/templates), same as apps/first-web:
+#   MR -> develop / release/vX.Y.Z : build only (no push)
+#   push develop                   : build + push develop-<sha>
+#   push release/vX.Y.Z            : build + push X.Y.Z-<sha>, deploy to staging (infra/apps-nonprod)
+#   push main                      : build + push m-<sha> (prod candidate)
+#   tag vX.Y.Z                     : retag m-<sha> -> vX.Y.Z
+include:
+  - component: $CI_SERVER_FQDN/ci/templates/pipeline-build-k8s@v1.0.1
+    inputs:
+      runner_tags: ["lab"]
