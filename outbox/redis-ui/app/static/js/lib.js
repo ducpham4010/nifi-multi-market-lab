@@ -187,15 +187,52 @@ export function toast(text, kind = "ok") {
 export async function copyText(value, what = "Đã chép") {
   try {
     await navigator.clipboard.writeText(value);
-    toast(what);
+    copied(value, what);
   } catch {
     // Clipboard API needs HTTPS (or localhost): fall back to a hidden textarea.
     const ta = h("textarea", { style: { position: "fixed", opacity: "0" } }, value);
     document.body.append(ta);
     ta.select();
-    try { document.execCommand("copy"); toast(what); } catch { toast("Trình duyệt không cho chép", "error"); }
+    try {
+      if (!document.execCommand("copy")) throw new Error();
+      copied(value, what);
+    } catch { toast("Trình duyệt không cho chép", "error"); }
     ta.remove();
   }
+}
+
+// Copy text that is still loading (a fetch started by the click). ClipboardItem takes the promise during the click,
+// which browsers that want a user gesture (Safari) accept; without it (plain HTTP has no Clipboard API) the text is
+// fetched first and copied through copyText.
+export async function copyLater(load, what = "Đã chép") {
+  const pending = load();
+  pending.catch(() => {});
+  if (window.ClipboardItem && navigator.clipboard?.write) {
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ "text/plain": pending.then((t) => new Blob([t], { type: "text/plain" })) })]);
+      copied(await pending, what);
+      return;
+    } catch { /* the fetch failed (said below) or the browser refused: try the other way */ }
+  }
+  let value;
+  try { value = await pending; } catch (e) { toast(e.message, "error"); return; }
+  await copyText(value, what);
+}
+
+function copied(value, what) {
+  // Most apps end a pasted text at its first NUL byte: say so rather than let the paste look complete.
+  if (value.includes("\0")) toast(`${what}. Giá trị có ký tự NUL (\\0): nhiều ứng dụng cắt chuỗi tại đó khi dán`, "info");
+  else toast(what);
+}
+
+// GET a URL as text (a whole string value): errors come as {detail} like api().
+export async function fetchText(path) {
+  const res = await fetch(path, { credentials: "same-origin" });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new ApiError(detailText(data.detail) || `HTTP ${res.status}`, res.status, data);
+  }
+  return res.text();
 }
 
 // Hover tooltip shared by the charts: one floating box that follows the pointer.

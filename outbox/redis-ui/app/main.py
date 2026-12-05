@@ -19,7 +19,7 @@ from urllib.parse import quote, urlsplit
 
 import redis
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
@@ -264,7 +264,7 @@ def make_app(data_dir: str | os.PathLike | None = None) -> FastAPI:
 
     @app.exception_handler(keys.Conflict)
     def conflict(request: Request, exc: keys.Conflict):
-        return JSONResponse({"detail": str(exc)}, status_code=409)
+        return JSONResponse({"detail": str(exc), **exc.extra}, status_code=409)
 
     @app.exception_handler(keys.Invalid)
     def invalid(request: Request, exc: keys.Invalid):
@@ -452,16 +452,26 @@ def make_app(data_dir: str | os.PathLike | None = None) -> FastAPI:
     def scan_keys(cid: str, request: Request, db: Db = None, cursor: str = "0",
                   match: Annotated[str | None, Query(max_length=1000)] = None,
                   type: Annotated[str | None, Query(max_length=40)] = None,
-                  count: Annotated[int, Query(ge=1, le=2000)] = 200):
+                  count: Annotated[int, Query(ge=1, le=2000)] = 200,
+                  exact: Annotated[str | None, Query(max_length=1000)] = None):
         _, r = client(cid, db, request)
         if not cursor.isdigit():
             raise HTTPException(422, "cursor phải là số")
-        return keys.scan(r, cursor, match or None, type or None, want=count)
+        return keys.scan(r, cursor, match or None, type or None, want=count,
+                         exact=exact.encode() if exact else None)
 
     @app.get("/api/c/{cid}/key")
     def key_detail(cid: str, request: Request, db: Db = None, k: str | None = None, kb: str | None = None):
         _, r = client(cid, db, request)
         return keys.detail(r, key_param(k, kb))
+
+    @app.get("/api/c/{cid}/key/raw")
+    def key_raw(cid: str, request: Request, db: Db = None, k: str | None = None, kb: str | None = None):
+        """The whole value of a string key as bytes (the detail sends MAX_STRING at most): copy and download."""
+        _, r = client(cid, db, request)
+        length, chunks = keys.string_chunks(r, key_param(k, kb))
+        return StreamingResponse(chunks, media_type="application/octet-stream", headers={
+            "Content-Length": str(length), "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/api/c/{cid}/key/items")
     def key_items(cid: str, request: Request, kind: str, db: Db = None, k: str | None = None,

@@ -1,3 +1,6 @@
-fastapi==0.161.1
+fastapi==0.165.1
+# FastAPI (<= 0.165.1) answers every request with 500 on opentelemetry-api 1.46: it calls the reshaped
+# _logs.get_logger() positionally. Lift the pin once a FastAPI release handles 1.46.
+opentelemetry-api==1.45.3
 uvicorn==0.54.0
 redis==8.1.0

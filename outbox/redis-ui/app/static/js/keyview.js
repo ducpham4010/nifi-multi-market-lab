@@ -2,7 +2,7 @@
 // reload(), edit(op, args), items(params), setValue(value)}.
 import { lineChart } from "./chart.js";
 import {
-  KIND_LABEL, KIND_NAME, api, btn, copyText, debounce, emptyState, field, fill, fmt, h, icon, iconBtn, isBin, kindChip,
+  KIND_LABEL, KIND_NAME, api, btn, copyLater, copyText, debounce, fetchText, emptyState, field, fill, fmt, h, icon, iconBtn, isBin, kindChip,
   modal, seg, show, toast,
 } from "./lib.js";
 
@@ -133,6 +133,7 @@ export function renderContent(d, env) {
 }
 
 // ---- string ------------------------------------------------------------------------------------------------
+const COPY_MAX = 16 * 1024 * 1024;   // bytes: a longer value goes through "Tải về" rather than the clipboard
 function stringView(d, env) {
   const value = d.value;
   const bin = isBin(value);
@@ -146,8 +147,19 @@ function stringView(d, env) {
   modes.push({ value: "hex", label: "Hex", icon: "binary" });
   const why = env.readonly ? "Kết nối chỉ đọc" : bin ? "Giá trị nhị phân: sửa bằng CLI" : d.truncated ? "Giá trị dài, chỉ hiện một phần: sửa bằng CLI" : null;
   const editBtn = btn("Sửa", { size: "sm", disabled: Boolean(why), title: why || "Sửa giá trị (giữ TTL)", onclick: () => drawEdit() }, "edit");
+  // A long value reached the page cut (MAX_STRING): copy and download fetch the whole of it (/key/raw).
+  const copyValue = () => {
+    if (!d.truncated) return copyText(text, "Đã chép giá trị");
+    if (bin) return toast("Giá trị nhị phân: bấm Tải về để lấy đủ từng byte", "info");
+    if (d.length > COPY_MAX) return toast(`Giá trị dài ${fmt.bytes(d.length)}, quá lớn để chép: bấm Tải về`, "info");
+    return copyLater(() => fetchText(env.rawUrl), `Đã chép toàn bộ ${fmt.bytes(d.length)}`);
+  };
+  const ext = parsed !== undefined ? "json" : bin ? "bin" : "txt";
+  const fileName = `${show(d.key).replace(/[^\p{L}\p{N}._-]+/gu, "_").slice(0, 100) || "value"}.${ext}`;
   const tools = [seg(modes, mode, (m) => { mode = m; drawView(); }, "Cách hiện"), h("span", { class: "grow" }), roNote(env),
-    iconBtn("copy", "Chép giá trị", { kind: "sm", onclick: () => copyText(text, "Đã chép giá trị") }), editBtn];
+    iconBtn("copy", d.truncated ? `Chép toàn bộ giá trị (${fmt.bytes(d.length)})` : "Chép giá trị", { kind: "sm", onclick: copyValue }),
+    h("a", { class: "icon-btn sm", href: env.rawUrl, download: fileName, title: `Tải về (${fmt.bytes(d.length)})`, "aria-label": "Tải về" }, icon("download", 18)),
+    editBtn];
 
   function drawView() {
     editBtn.hidden = false;
@@ -157,7 +169,7 @@ function stringView(d, env) {
     else content = text === "" ? h("span", { class: "faint" }, "(chuỗi rỗng)") : text;
     fill(body,
       d.truncated && h("div", { class: "notice", style: { margin: "12px 12px 0" } }, icon("alert", 16),
-        `Giá trị dài ${fmt.bytes(d.length)}: trang chỉ hiện ${fmt.bytes(show(value).length)} đầu.`),
+        `Giá trị dài ${fmt.bytes(d.length)}: trang chỉ hiện ${fmt.bytes(bytesOf(value).length)} đầu. Nút chép và tải về vẫn lấy đủ cả giá trị.`),
       h("pre", { class: "value-view" }, content));
   }
 
@@ -595,11 +607,13 @@ function infoView(d, env) {
 // ---- create a key ------------------------------------------------------------------------------------------
 const CREATE_KINDS = ["string", "hash", "list", "set", "zset", "stream", "json", "timeseries"];
 
-export function createKeyDialog({ base, db, prefix = "", onCreated }) {
+export function createKeyDialog({ base, db, prefix = "", onCreated, onExists }) {
   let kind = "string";
   const name = h("input", { type: "text", class: "mono", value: prefix, placeholder: "vd. demo:driver:d2001", spellcheck: false });
   const ttl = h("input", { type: "number", class: "mono", min: 1, placeholder: "không hết hạn" });
   const content = h("div");
+  const exists = h("div", { class: "notice", hidden: true });
+  name.addEventListener("input", () => { exists.hidden = true; });
   let read = () => ({});
   const picker = h("div", { class: "type-pick", role: "radiogroup", "aria-label": "Kiểu dữ liệu" },
     CREATE_KINDS.map((k) => h("button", {
@@ -640,15 +654,30 @@ export function createKeyDialog({ base, db, prefix = "", onCreated }) {
       field("Kiểu dữ liệu", picker),
       content,
       field("Hết hạn sau (giây)", ttl, "Để trống: không hết hạn"),
+      exists,
     ],
     actions: [
       { label: "Huỷ" },
       {
         label: "Tạo key", kind: "primary",
-        onclick: async () => {
+        onclick: async (close) => {
           if (!name.value) throw new Error("Tên key đang trống");
           const body = { db, key: name.value, kind, ttl: ttl.value ? Number(ttl.value) : null, ...read() };
-          await api(`${base}/key/create`, { method: "POST", body });
+          try {
+            await api(`${base}/key/create`, { method: "POST", body });
+          } catch (e) {
+            // The key list only shows what SCAN reached so far: say what the existing key is and offer to open it.
+            const x = e.status === 409 && e.body?.exists;
+            if (!x) throw e;
+            const key = name.value;
+            fill(exists, icon("alert", 16),
+              h("span", { class: "grow" }, `db${db} đã có key `, h("code", {}, key), ` (${KIND_NAME[x.kind] || x.type}, `,
+                x.ttl > 0 ? `hết hạn sau ${fmt.ttl(x.ttl)}` : "không hết hạn",
+                "). Danh sách key quét dần từng phần nên có thể chưa hiện nó."),
+              onExists && btn("Mở key này", { size: "sm", onclick: () => { close(); onExists(key); } }, "right"));
+            exists.hidden = false;
+            return false;
+          }
           toast(`Đã tạo ${KIND_LABEL[kind].toLowerCase()} ${name.value}`);
           onCreated(name.value, kind);
         },

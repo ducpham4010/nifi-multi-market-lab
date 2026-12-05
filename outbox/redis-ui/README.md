@@ -47,8 +47,20 @@ Ai mở trang trước khi có tài khoản thì người đó tạo tài khoả
 
 ### Key
 
-- **Danh sách** dùng `SCAN` (không dùng `KEYS`), mỗi lần quét tới khi đủ 300 key; "Quét tiếp" để đi tiếp.
+- **Danh sách** dùng `SCAN` (không dùng `KEYS`). Mỗi lượt quét tới khi đủ 300 key hoặc hết 0,5 giây; "Quét tiếp"
+  để đi tiếp.
   - Lọc theo mẫu (`demo:driver:*`; gõ chữ thường thì thành `*chữ*`) và theo kiểu.
+  - Lọc trên database lớn thì danh sách mới chỉ là một phần. Mỗi lệnh `SCAN … COUNT 1000` xem khoảng 1.000 key dù
+    `MATCH` là gì, nên dòng trên danh sách ghi đã quét bao nhiêu (`đã quét 32% (660.000/2.003.000 key)`). Chưa thấy
+    key nào khớp không có nghĩa là không có.
+  - "Quét hết" quét tiếp cho tới cuối database. Nút dừng khi đã có 5.000 key khớp; lúc đó nên thu hẹp bộ lọc.
+  - Chữ gõ vào ô lọc còn được tra thẳng như một tên key (`TYPE`, O(1)). Có key mang đúng tên đó thì nó hiện đầu danh
+    sách, mục "Đúng tên", dù `SCAN` chưa tới.
+  - Tạo key trùng tên thì hộp thoại báo kiểu và TTL của key đang có, kèm nút "Mở key này".
+  - Đo trên Redis 8.12 có 2 triệu key (máy host gọi máy lab):
+    - Một lệnh `SCAN COUNT 1000` chiếm khoảng 0,33 ms của server.
+    - Một lượt 0,5 giây xem được khoảng 600.000–700.000 key.
+    - Quét hết 2 triệu key mất khoảng 1,5 giây.
   - Hai cách hiện: danh sách, hoặc cây thư mục theo dấu `:`.
   - Mỗi key có nhãn kiểu và TTL còn lại. Phím `/` để lọc, `↑` `↓` để chuyển key.
 - **Một key**: kiểu, TTL (đếm ngược; bấm để đặt hoặc bỏ), số phần tử, `MEMORY USAGE`, `OBJECT ENCODING`; đổi tên
@@ -56,7 +68,7 @@ Ai mở trang trước khi có tài khoản thì người đó tạo tài khoả
 
 | Kiểu | Xem | Sửa |
 |---|---|---|
-| string | Văn bản, JSON (tô màu), hex; giá trị dài hơn 512 KB chỉ hiện phần đầu | Sửa cả giá trị, giữ TTL (`SET … KEEPTTL`) |
+| string | Văn bản, JSON (tô màu), hex. Giá trị dài hơn 512 KB chỉ hiện phần đầu, nhưng nút chép (tới 16 MB) và tải về vẫn lấy đủ cả giá trị | Sửa cả giá trị, giữ TTL (`SET … KEEPTTL`) |
 | hash | Bảng trường/giá trị, lọc (`HSCAN MATCH`), 100 dòng một trang | Thêm, sửa (cả tên trường), xoá trường |
 | list | Bảng theo chỉ số | Thêm vào đầu/cuối, sửa, xoá phần tử theo vị trí |
 | set | Bảng phần tử, lọc | Thêm nhiều phần tử, sửa, xoá |
@@ -126,8 +138,9 @@ phân (trong URL: `k=` hoặc `kb=`).
 | `GET/POST /api/connections`, `GET/PUT/DELETE /api/connections/{id}` | Kết nối Redis. Không bao giờ trả mật khẩu (chỉ `has_password`). PUT không kèm `password` thì giữ mật khẩu cũ, `"password": ""` thì bỏ |
 | `POST /api/connections/test`, `GET /api/connections/{id}/probe` | Kiểm tra kết nối (form chưa lưu / kết nối đã lưu) |
 | `GET /api/c/{id}/dbs` | Số database và số key mỗi database |
-| `GET /api/c/{id}/keys?db=&cursor=&match=&type=&count=` | Một lượt `SCAN`, kèm kiểu và TTL |
+| `GET /api/c/{id}/keys?db=&cursor=&match=&type=&count=&exact=` | Một lượt `SCAN` (tối đa 0,5 giây), kèm kiểu, TTL, `scanned` (số key đã xem). `exact`: tra thẳng tên đó |
 | `GET /api/c/{id}/key?db=&k=`, `GET /api/c/{id}/key/items?db=&k=&kind=&cursor=&match=&rev=` | Một key và trang đầu nội dung; các trang sau |
+| `GET /api/c/{id}/key/raw?db=&k=` | Toàn bộ giá trị của key string, dạng byte (`application/octet-stream`), gửi từng khúc 1 MB bằng `GETRANGE` để app không giữ cả giá trị lớn trong RAM |
 | `PUT /api/c/{id}/key/value`, `POST /api/c/{id}/key/{edit,create,rename,ttl,delete}` | Sửa (403 khi kết nối chỉ đọc; 409 khi key vừa đổi ở nơi khác) |
 | `POST /api/c/{id}/cli` | `{"db", "lines": [...], "confirm"}` → kết quả từng dòng; 409 kèm `confirm` nếu có lệnh cần xác nhận |
 | `GET /api/c/{id}/commands` | Lệnh, mô tả, cú pháp (`COMMAND DOCS`, cache 10 phút) |

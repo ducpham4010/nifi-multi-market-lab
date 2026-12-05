@@ -138,6 +138,25 @@ def test_edits(r, clean):
         keys.edit(r, b"gone", "hash", "hset", {"field": b"f", "value": b"v", "old": b"x"})
 
 
+def test_scan_big_database(r, clean):
+    """A filter on a big database: each SCAN call looks at ~SCAN_COUNT keys, the time budget sets how far one request
+    goes, and an exact name is found at once wherever SCAN is."""
+    pipe = r.pipeline(transaction=False)
+    for i in range(20_000):
+        pipe.execute_command("SET", f"order:{i}", "x")
+    pipe.execute_command("SET", "driver:17", "x")
+    pipe.execute()
+    first = keys.scan(r, match="nothing:*", want=10, budget=0)                # one call only
+    assert first["calls"] == 1 and first["scanned"] == keys.SCAN_COUNT and first["cursor"] != "0"
+    assert "exact" not in first
+    full = keys.scan(r, match="driver:*", want=10)                            # well within the budget
+    assert full["cursor"] == "0" and full["calls"] >= 15
+    assert [k["key"] for k in full["keys"]] == ["driver:17"]
+    found = keys.scan(r, match="*driver:17*", want=10, budget=0, exact=b"driver:17")
+    assert found["exact"] == {"key": "driver:17", "type": "string", "kind": "string", "ttl": -1}
+    assert keys.scan(r, match="*driver:18*", budget=0, exact=b"driver:18")["exact"] is None
+
+
 def test_create_rename_ttl_delete(r, clean):
     for kind, args in [("string", {"value": b"v"}), ("hash", {"fields": [(b"f", b"v")]}), ("list", {"values": [b"a", b"b"]}),
                        ("set", {"values": [b"a"]}), ("zset", {"members": [(b"a", "1")]}), ("stream", {"fields": [(b"f", b"v")]}),
@@ -145,8 +164,12 @@ def test_create_rename_ttl_delete(r, clean):
         keys.create(r, f"new:{kind}".encode(), kind, 60 if kind == "hash" else None, args)
         assert rconn.kind_of(rconn.text(r.execute_command("TYPE", f"new:{kind}"))) == kind
     assert 0 < r.execute_command("TTL", "new:hash") <= 60
-    with pytest.raises(keys.Conflict):
+    with pytest.raises(keys.Conflict) as taken:
         keys.create(r, b"new:string", "string", None, {"value": b"again"})
+    assert taken.value.extra == {"exists": {"type": "string", "kind": "string", "ttl": None}}
+    with pytest.raises(keys.Conflict) as taken:
+        keys.create(r, b"new:hash", "list", None, {"values": [b"a"]})
+    assert taken.value.extra["exists"]["kind"] == "hash" and 0 < taken.value.extra["exists"]["ttl"] <= 60_000
     with pytest.raises(keys.Invalid):
         keys.create(r, b"new:empty", "hash", None, {"fields": []})
     assert r.execute_command("EXISTS", "new:empty") == 0
@@ -159,6 +182,29 @@ def test_create_rename_ttl_delete(r, clean):
     keys.set_ttl(r, b"new:set", None)
     assert r.execute_command("TTL", "new:set") == -1
     assert keys.delete(r, [b"new:set", b"new:zset", b"nope"]) == 2
+
+
+def test_long_string(r, clean):
+    """A value over MAX_STRING: the page gets whole characters of the start (not a cut UTF-8 sequence that would
+    read as binary), copy and download get every byte in RAW_CHUNK pieces."""
+    text = "Đường Nguyễn Trãi, Thanh Xuân, Hà Nội; " * 80_000                    # 4 MB, multi-byte characters
+    value = next(v for v in (("x" * n + text).encode() for n in range(4))       # MAX_STRING splits a character
+                 if v[:keys.MAX_STRING].decode("utf-8", "ignore").encode() != v[:keys.MAX_STRING])
+    assert len(value) > 3 * keys.RAW_CHUNK
+    r.execute_command("SET", "long:vi", value)
+    d = keys.detail(r, b"long:vi")
+    assert d["truncated"] and d["length"] == len(value) and isinstance(d["value"], str)
+    assert value.startswith(d["value"].encode()) and keys.MAX_STRING - 3 <= len(d["value"].encode()) <= keys.MAX_STRING
+    length, chunks = keys.string_chunks(r, b"long:vi")
+    parts = list(chunks)
+    assert length == len(value) and b"".join(parts) == value and max(map(len, parts)) == keys.RAW_CHUNK
+    r.execute_command("SET", "empty", "")
+    assert keys.string_chunks(r, b"empty")[0] == 0 and list(keys.string_chunks(r, b"empty")[1]) == []
+    r.execute_command("RPUSH", "a:list", "x")
+    with pytest.raises(keys.Invalid):
+        keys.string_chunks(r, b"a:list")
+    with pytest.raises(keys.Missing):
+        keys.string_chunks(r, b"nope")
 
 
 def test_binary_keys_and_values(r, clean):
@@ -215,12 +261,23 @@ def test_http_end_to_end(conn, r, clean, tmp_path):
         db = conn["db"]
         assert c.post(f"/api/c/{cid}/sample", json={"db": db}).status_code == 200
         listed = c.get(f"/api/c/{cid}/keys", params={"db": db, "match": "demo:driver:*"}).json()
-        assert len(listed["keys"]) == 12
+        assert len(listed["keys"]) == 12 and listed["scanned"] >= keys.SCAN_COUNT and "exact" not in listed
+        exact = c.get(f"/api/c/{cid}/keys", params={"db": db, "match": "*demo:driver:d1001*", "exact": "demo:driver:d1001"})
+        assert exact.json()["exact"]["kind"] == "hash"
+        taken = c.post(f"/api/c/{cid}/key/create", json={"db": db, "key": "demo:driver:d1001", "kind": "string", "value": "x"})
+        assert taken.status_code == 409 and taken.json()["exists"]["kind"] == "hash"
         d = c.get(f"/api/c/{cid}/key", params={"db": db, "k": "demo:driver:d1001"}).json()
         assert d["kind"] == "hash" and d["length"] == 7
         assert c.get(f"/api/c/{cid}/key", params={"db": db, "k": "nope"}).status_code == 404
         r.execute_command("SET", b"bin:\xff", b"x")
         assert c.get(f"/api/c/{cid}/key", params={"db": db, "kb": "YmluOv8="}).json()["value"] == "x"
+        big = b"\x00\xffNUL and binary " * 60_000                                   # 1.2 MB, not UTF-8
+        r.execute_command("SET", "big:bin", big)
+        raw = c.get(f"/api/c/{cid}/key/raw", params={"db": db, "k": "big:bin"})
+        assert raw.status_code == 200 and raw.content == big and raw.headers["content-length"] == str(len(big))
+        assert raw.headers["content-type"] == "application/octet-stream" and raw.headers["cache-control"] == "no-store"
+        assert c.get(f"/api/c/{cid}/key/raw", params={"db": db, "k": "demo:driver:d1001"}).status_code == 422
+        assert c.get(f"/api/c/{cid}/key/raw", params={"db": db, "k": "nope"}).status_code == 404
         e = c.post(f"/api/c/{cid}/key/edit", json={"db": db, "key": "demo:driver:d1001", "kind": "hash", "op": "hset",
                                                     "args": {"field": "status", "value": "on_trip"}})
         assert e.status_code == 200 and r.execute_command("HGET", "demo:driver:d1001", "status") == b"on_trip"

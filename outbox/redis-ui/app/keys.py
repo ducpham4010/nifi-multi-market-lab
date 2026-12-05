@@ -6,14 +6,18 @@ All functions take a raw client (rconn.Pools.client).
 import json
 import math
 import secrets
+import time
+from collections.abc import Iterator
 
 import redis
 
 from app.rconn import enc, kind_of, text
 
 PAGE = 100                    # items of a hash, list, set, zset, stream or time series per page
-SCAN_COUNT = 1000             # COUNT hint of each SCAN call
+SCAN_COUNT = 1000             # COUNT hint of each SCAN call: Redis looks at about this many keys per call
+SCAN_BUDGET = 0.5             # seconds of SCAN calls per request (each call holds Redis ~0.3 ms per 1000 keys)
 MAX_STRING = 512 * 1024       # bytes of a string value sent to the page; longer values are cut and read-only
+RAW_CHUNK = 1024 * 1024       # bytes per GETRANGE when the whole value is sent (copy, download)
 INFO_COMMANDS = {"bloom": "BF.INFO", "cuckoo": "CF.INFO", "topk": "TOPK.INFO", "cms": "CMS.INFO",
                  "tdigest": "TDIGEST.INFO", "vectorset": "VINFO"}
 CREATABLE = ("string", "hash", "list", "set", "zset", "stream", "json", "timeseries")
@@ -24,7 +28,11 @@ class Missing(Exception):
 
 
 class Conflict(Exception):
-    """The key changed under the edit, or the target already exists."""
+    """The key changed under the edit, or the target already exists. Keyword arguments go into the JSON reply."""
+
+    def __init__(self, message: str, **extra):
+        super().__init__(message)
+        self.extra = extra
 
 
 class Invalid(ValueError):
@@ -81,13 +89,19 @@ def check_score(score: str) -> str:
 
 # ---- listing ------------------------------------------------------------------------------------------------
 def scan(r: redis.Redis, cursor: str = "0", match: str | None = None, type_: str | None = None,
-         want: int = 200, max_calls: int = 40) -> dict:
-    """SCAN from `cursor` until `want` keys or `max_calls` calls (a sparse MATCH on a big database returns few keys
-    per call). Returns the next cursor ("0" = done) and each key with its type and TTL in milliseconds."""
+         want: int = 200, budget: float = SCAN_BUDGET, exact: bytes | None = None) -> dict:
+    """SCAN from `cursor` until `want` keys, the end, or `budget` seconds of calls. Each call looks at about
+    SCAN_COUNT keys whatever MATCH says, so a filter on a database of millions finds little per call: a time
+    budget (not a call count) lets one request cover a large part of it. Returns the next cursor ("0" = done),
+    `scanned` (keys looked at, about SCAN_COUNT per call) and each key with its type and TTL in milliseconds.
+
+    `exact`: also look this name up directly (`exact` in the reply, None if absent). Finding one key by SCAN
+    may take the whole database; asking for it by name is O(1)."""
     found: list[bytes] = []
     seen: set[bytes] = set()
     calls = 0
     cur = cursor or "0"
+    deadline = time.monotonic() + budget
     while True:
         args = ["SCAN", cur, "COUNT", SCAN_COUNT]
         if match:
@@ -101,21 +115,26 @@ def scan(r: redis.Redis, cursor: str = "0", match: str | None = None, type_: str
             if k not in seen:
                 seen.add(k)
                 found.append(k)
-        if cur == "0" or len(found) >= want or calls >= max_calls:
+        if cur == "0" or len(found) >= want or time.monotonic() >= deadline:
             break
+    lookup = found + ([exact] if exact is not None else [])
     pipe = r.pipeline(transaction=False)
-    for k in found:
+    for k in lookup:
         pipe.execute_command("TYPE", k)
         pipe.execute_command("PTTL", k)
-    replies = pipe.execute(raise_on_error=False) if found else []
-    keys = []
-    for i, k in enumerate(found):
+    replies = pipe.execute(raise_on_error=False) if lookup else []
+    rows = []
+    for i, k in enumerate(lookup):
         t, ttl = replies[2 * i], replies[2 * i + 1]
         t = text(t) if isinstance(t, bytes) else "?"
         if t == "none":
-            continue                      # expired or deleted between SCAN and TYPE
-        keys.append({"key": enc(k), "type": t, "kind": kind_of(t), "ttl": ttl if isinstance(ttl, int) else None})
-    return {"cursor": cur, "keys": keys, "calls": calls}
+            rows.append(None)             # expired or deleted between SCAN and TYPE (or no such exact key)
+            continue
+        rows.append({"key": enc(k), "type": t, "kind": kind_of(t), "ttl": ttl if isinstance(ttl, int) else None})
+    out = {"cursor": cur, "keys": [x for x in rows[:len(found)] if x], "calls": calls, "scanned": calls * SCAN_COUNT}
+    if exact is not None:
+        out["exact"] = rows[-1]
+    return out
 
 
 def databases(r: redis.Redis) -> dict:
@@ -155,11 +174,36 @@ def detail(r: redis.Redis, key: bytes) -> dict:
     return out
 
 
+def _whole_chars(data: bytes) -> bytes:
+    """A cut UTF-8 text without the character the cut split (up to 3 bytes), so it still reads as text."""
+    for drop in range(4):
+        try:
+            (data[:-drop] if drop else data).decode("utf-8")
+            return data[:-drop] if drop else data
+        except UnicodeDecodeError:
+            continue
+    return data
+
+
+def string_chunks(r: redis.Redis, key: bytes) -> tuple[int, Iterator[bytes]]:
+    """The whole value of a string key, for copy and download: its length, and the bytes RAW_CHUNK at a time
+    (GETRANGE) so a value of hundreds of MB never sits whole in the app's memory. The length is read first: a value
+    that shrinks while it is being sent ends the response short, and the client sees a broken download."""
+    if kind_of(_type(r, key)) != "string":
+        raise Invalid("Chỉ lấy được toàn bộ giá trị của key kiểu string")
+    length = r.execute_command("STRLEN", key)
+
+    def chunks():
+        for start in range(0, length, RAW_CHUNK):
+            yield r.execute_command("GETRANGE", key, start, min(start + RAW_CHUNK, length) - 1)
+    return length, chunks()
+
+
 def _content(r: redis.Redis, key: bytes, kind: str) -> dict:
     if kind == "string":
         length = r.execute_command("STRLEN", key)
         if length > MAX_STRING:
-            value = r.execute_command("GETRANGE", key, 0, MAX_STRING - 1)
+            value = _whole_chars(r.execute_command("GETRANGE", key, 0, MAX_STRING - 1))
         else:
             value = r.execute_command("GET", key) or b""
         return {"length": length, "value": enc(value), "truncated": length > MAX_STRING}
@@ -393,15 +437,23 @@ def _type_is(r: redis.Redis, key: bytes, kind: str) -> None:
         raise Conflict(f"Key giờ là kiểu {actual}: tải lại")
 
 
+def _absent(r: redis.Redis, key: bytes) -> None:
+    """Conflict, with the existing key's type and TTL (the page offers to open it), if `key` exists."""
+    t = text(r.execute_command("TYPE", key))
+    if t != "none":
+        ttl = r.execute_command("PTTL", key)
+        raise Conflict("Key này đã có", exists={"type": t, "kind": kind_of(t), "ttl": ttl if isinstance(ttl, int) and ttl > 0 else None})
+
+
 def create(r: redis.Redis, key: bytes, kind: str, ttl: int | None, a: dict) -> None:
     """A new key with its first content. Fails (Conflict) if the key exists."""
     if kind not in CREATABLE:
         raise Invalid(f"Không tạo được key kiểu {kind}")
-    if r.execute_command("EXISTS", key):
-        raise Conflict("Key này đã có")
+    _absent(r, key)
     if kind == "string":
         args = ["SET", key, a.get("value", b""), "NX"] + (["EX", ttl] if ttl else [])
         if r.execute_command(*args) is None:
+            _absent(r, key)
             raise Conflict("Key này đã có")
         return
     if kind == "json":

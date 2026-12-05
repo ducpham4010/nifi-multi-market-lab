@@ -8,12 +8,16 @@ import { createKeyDialog, renderContent } from "../keyview.js";
 const TYPES = ["", "string", "hash", "list", "set", "zset", "stream", "ReJSON-RL", "TSDB-TYPE", "vectorset"];
 const TYPE_LABEL = { "": "Mọi kiểu", "ReJSON-RL": "json", "TSDB-TYPE": "timeseries" };
 const GLOB = /[*?[\]]/;
+const MAX_LISTED = 5000;     // "Quét hết" stops once this many keys match: the filter is too wide to list them all
 
 export function create(ctx) {
   const el = h("section", { class: "browser" });
   const state = {
     match: "", type: "", mode: prefs.get("key-mode", "list"), keys: new Map(), cursor: "0", done: false,
-    loading: false, selected: null, expanded: new Set(), seq: 0, detailSeq: 0, ttlTimer: null,
+    loading: false, error: false, selected: null, expanded: new Set(), seq: 0, detailSeq: 0, ttlTimer: null,
+    scanned: 0,        // keys SCAN has looked at so far (about 1000 per call, whatever the filter)
+    exact: null,       // the key named exactly like the filter text, looked up by name (SCAN may take long to reach it)
+    scanAll: 0,        // id of the running "Quét hết" loop, 0 when none
   };
 
   // ---- left pane ------------------------------------------------------------------------------------------
@@ -24,7 +28,9 @@ export function create(ctx) {
   const summary = h("div", { class: "keys-summary" });
   const list = h("div", { class: "key-list", role: "listbox", "aria-label": "Key", tabindex: "0" });
   const moreBtn = btn("Tải thêm", { size: "sm", onclick: () => load(false) }, "down");
-  const foot = h("div", { class: "keys-foot" }, moreBtn);
+  const allBtn = btn("Quét hết", { size: "sm", kind: "primary", onclick: () => scanAll() }, "search");
+  const stopBtn = btn("Dừng quét", { size: "sm", onclick: () => { state.scanAll = 0; drawList(); } }, "x");
+  const foot = h("div", { class: "keys-foot" }, moreBtn, allBtn, stopBtn);
   const pane = h("aside", { class: "keys-pane" },
     h("div", { class: "keys-tools" },
       h("div", { class: "search-box" }, icon("search", 16), filter),
@@ -35,6 +41,8 @@ export function create(ctx) {
   const detail = h("div", { class: "detail-pane" });
   el.append(pane, detail);
 
+  // Key counts (INFO keyspace) may arrive after the first page: redraw the "đã quét x/y" line then.
+  window.addEventListener("dbschange", () => { if (!el.hidden && ctx.conn && !state.loading && !state.error) drawList(); });
   filter.addEventListener("input", debounce(() => { state.match = filter.value.trim(); load(true); }, 350));
   filter.addEventListener("keydown", (e) => { if (e.key === "Enter") { state.match = filter.value.trim(); load(true); } });
   typeSel.addEventListener("change", () => { state.type = typeSel.value; load(true); });
@@ -55,33 +63,105 @@ export function create(ctx) {
   const base = () => `/api/c/${encodeURIComponent(ctx.conn.id)}`;
   const pattern = () => (!state.match ? "" : GLOB.test(state.match) ? state.match : `*${state.match}*`);
 
+  // One request scans for up to half a second (server side); true when its keys made it to the list.
   async function load(reset) {
-    if (!ctx.conn) return;
+    if (!ctx.conn) return false;
     const seq = ++state.seq;
     if (reset) {
       state.keys = new Map();
       state.cursor = "0";
       state.done = false;
+      state.scanned = 0;
+      state.exact = null;
+      state.scanAll = 0;
       fill(list, spinner("Đang quét key…"));
     }
     state.loading = true;
-    moreBtn.disabled = true;
+    state.error = false;
+    drawFoot();
     try {
-      const r = await api(`${base()}/keys?${qs({ db: ctx.db, cursor: state.cursor, match: pattern(), type: state.type, count: 300 })}`);
-      if (seq !== state.seq) return;
+      const params = { db: ctx.db, cursor: state.cursor, match: pattern(), type: state.type, count: 300 };
+      if (reset && state.match) params.exact = state.match;
+      const r = await api(`${base()}/keys?${qs(params)}`);
+      if (seq !== state.seq) return false;
       for (const k of r.keys) state.keys.set(keyId(k.key), k);
+      if (reset) state.exact = r.exact || null;
       state.cursor = r.cursor;
       state.done = r.cursor === "0";
+      state.scanned += r.scanned;
+      state.loading = false;
       drawList();
+      return true;
     } catch (e) {
-      if (seq !== state.seq) return;
+      if (seq !== state.seq) return false;
+      state.error = true;
+      state.scanAll = 0;
       fill(list, emptyState("plugOff", "Không đọc được key", e.message,
         btn("Thử lại", { onclick: () => load(true) }, "refresh"), h("a", { class: "btn", href: "#/ket-noi" }, "Xem kết nối")));
       fill(summary);
-      foot.hidden = true;
+      return false;
     } finally {
-      if (seq === state.seq) { state.loading = false; moreBtn.disabled = false; }
+      if (seq === state.seq) { state.loading = false; drawFoot(); }
     }
+  }
+
+  // Keep scanning until the end of the database (or MAX_LISTED matches, or "Dừng quét").
+  async function scanAll() {
+    if (state.scanAll || state.done) return;
+    const run = Date.now();
+    state.scanAll = run;
+    drawList();
+    while (state.scanAll === run && !state.done && state.keys.size < MAX_LISTED) {
+      if (!(await load(false))) break;
+    }
+    if (state.scanAll !== run) return;      // stopped, or a new filter started over
+    state.scanAll = 0;
+    drawList();
+    if (!state.done) toast(`Đã dừng ở ${fmt.num(state.keys.size)} key khớp: thu hẹp bộ lọc để xem hết`, "info");
+  }
+
+  const filtering = () => Boolean(pattern() || state.type);
+
+  // How far SCAN got: {done, scanned, total, pct}. `total` (INFO keyspace) is missing until the db list loads.
+  function progress() {
+    const total = ctx.dbs?.keyspace?.[ctx.db]?.keys ?? (ctx.dbs ? 0 : null);
+    if (state.done) return { done: true, scanned: total ?? state.scanned, total };
+    const scanned = total ? Math.min(state.scanned, total) : state.scanned;
+    return { done: false, scanned, total, pct: total ? Math.min(99, Math.floor((scanned / total) * 100)) : null };
+  }
+
+  function scannedText(p) {
+    return p.total ? `${p.pct || "<1"}% (${fmt.num(p.scanned)}/${fmt.num(p.total)} key)` : `khoảng ${fmt.num(p.scanned)} key`;
+  }
+
+  function drawSummary(count) {
+    const p = progress();
+    if (!filtering()) {
+      fill(summary,
+        h("span", {}, `${fmt.num(count)} key`),
+        p.total != null && h("span", { class: "grow", style: { textAlign: "right" } }, `${fmt.num(p.total)} trong db${ctx.db}`));
+      return;
+    }
+    fill(summary,
+      h("span", {}, `${fmt.num(count)} key khớp`),
+      h("span", { class: "grow", style: { textAlign: "right" } },
+        p.done ? `đã quét hết${p.total ? ` ${fmt.num(p.total)} key` : ""}` : `đã quét ${scannedText(p)}`),
+      !p.done && p.pct != null && h("span", { class: "scan-bar", "aria-hidden": "true" }, h("i", { style: { width: `${Math.max(p.pct, 1)}%` } })));
+  }
+
+  function drawFoot() {
+    foot.hidden = state.error || state.done;
+    moreBtn.hidden = Boolean(state.scanAll);
+    allBtn.hidden = Boolean(state.scanAll) || !filtering();
+    stopBtn.hidden = !state.scanAll;
+    moreBtn.disabled = allBtn.disabled = state.loading;
+    moreBtn.querySelector("span").textContent = filtering() ? "Quét tiếp" : "Tải thêm";
+  }
+
+  // Drop a key from the list (deleted, renamed, gone).
+  function forget(key) {
+    state.keys.delete(keyId(key));
+    if (state.exact && keyId(state.exact.key) === keyId(key)) state.exact = null;
   }
 
   const sorted = () => [...state.keys.values()].sort((a, b) => show(a.key).localeCompare(show(b.key), "vi", { numeric: true }));
@@ -142,16 +222,26 @@ export function create(ctx) {
   }
 
   function drawList() {
-    const keys = sorted();
-    const total = ctx.dbs?.keyspace?.[ctx.db]?.keys;
-    fill(summary,
-      h("span", {}, `${fmt.num(keys.length)} key`),
-      (pattern() || state.type) && h("span", {}, "khớp bộ lọc"),
-      total != null && h("span", { class: "grow", style: { textAlign: "right" } }, `${fmt.num(total)} trong db${ctx.db}`));
-    foot.hidden = state.done;
-    moreBtn.querySelector("span").textContent = "Quét tiếp";
+    const exactId = state.exact && keyId(state.exact.key);
+    const keys = sorted().filter((k) => keyId(k.key) !== exactId);
+    drawSummary(keys.length + (state.exact ? 1 : 0));
+    drawFoot();
+    // A key named exactly like the filter text comes first, found by name: SCAN alone may need the whole database.
+    const pinned = state.exact ? [h("div", { class: "list-label" }, "Đúng tên"), keyRow(state.exact)] : [];
     if (!keys.length) {
-      if (!state.done) { fill(list, h("div", { class: "empty" }, h("p", {}, "Chưa thấy key khớp trong phần đã quét."))); return; }
+      const p = progress();
+      if (state.exact) {
+        fill(list, pinned, h("p", { class: "list-note" }, p.done
+          ? `Không có key nào khác khớp ${pattern() || "*"}.`
+          : `Chưa thấy key khác khớp ${pattern() || "*"} trong ${scannedText(p)} đã quét.`));
+        return;
+      }
+      if (!state.done) {
+        fill(list, emptyState(state.scanAll ? "hourglass" : "search", state.scanAll ? "Đang quét…" : "Chưa thấy key khớp",
+          `Mới quét ${scannedText(p)} của db${ctx.db}. SCAN duyệt database từng phần, nên chưa thấy chưa chắc là không có: `
+          + "bấm Quét hết, hoặc gõ đúng tên key để tra thẳng."));
+        return;
+      }
       const emptyDb = !pattern() && !state.type;
       fill(list, emptyState(emptyDb ? "database" : "search", emptyDb ? `db${ctx.db} đang trống` : "Không có key nào khớp",
         emptyDb ? "Tạo key đầu tiên, hoặc nạp bộ dữ liệu mẫu để xem thử." : `Mẫu ${pattern() || "*"}${state.type ? `, kiểu ${TYPE_LABEL[state.type] ?? state.type}` : ""}.`,
@@ -169,9 +259,9 @@ export function create(ctx) {
       }
       const out = [];
       drawTree(buildTree(keys), 0, out);
-      fill(list, out);
+      fill(list, pinned, pinned.length ? h("div", { class: "list-label" }, "Khớp bộ lọc") : null, out);
     } else {
-      fill(list, keys.map((k) => keyRow(k)));
+      fill(list, pinned, pinned.length ? h("div", { class: "list-label" }, "Khớp bộ lọc") : null, keys.map((k) => keyRow(k)));
     }
   }
 
@@ -232,12 +322,13 @@ export function create(ctx) {
       if (seq !== state.detailSeq) return;
       drawDetail(d);
       // Keep the list in step (type and TTL may have changed since the scan).
-      const row = state.keys.get(keyId(key));
-      if (row && (row.kind !== d.kind || row.ttl !== d.ttl)) { Object.assign(row, { kind: d.kind, type: d.type, ttl: d.ttl }); drawList(); }
+      for (const row of [state.keys.get(keyId(key)), state.exact && keyId(state.exact.key) === keyId(key) ? state.exact : null]) {
+        if (row && (row.kind !== d.kind || row.ttl !== d.ttl)) { Object.assign(row, { kind: d.kind, type: d.type, ttl: d.ttl }); drawList(); }
+      }
     } catch (e) {
       if (seq !== state.detailSeq) return;
       if (e.status === 404) {
-        state.keys.delete(keyId(key));
+        forget(key);
         drawList();
         fill(detail, h("div", { class: "detail" }, h("div", { class: "card" }, emptyState("hourglass", "Key không còn nữa", e.message,
           btn("Đóng", { onclick: clearSelection })))));
@@ -265,6 +356,7 @@ export function create(ctx) {
     const lengthLabel = { string: "byte", hash: "trường", list: "phần tử", set: "phần tử", zset: "phần tử", stream: "bản ghi", timeseries: "mẫu", vectorset: "phần tử" }[d.kind];
     const env = {
       ctx, base: base(), db: ctx.db, key, readonly: ro, reload,
+      rawUrl: `${base()}/key/raw?${qs({ db: ctx.db, ...keyQuery(key) })}`,
       async edit(op, args) {
         const r = await api(`${base()}/key/edit`, { method: "POST", body: { db: ctx.db, key, kind: d.kind, op, args } });
         return r;
@@ -334,8 +426,8 @@ export function create(ctx) {
             const name = input.value;
             if (!name) throw new Error("Tên mới đang trống");
             const r = await api(`${base()}/key/rename`, { method: "POST", body: { db: ctx.db, key: d.key, new: name, overwrite: overwrite.checked } });
-            const row = state.keys.get(keyId(d.key));
-            state.keys.delete(keyId(d.key));
+            const row = state.keys.get(keyId(d.key)) || (state.exact && keyId(state.exact.key) === keyId(d.key) ? state.exact : null);
+            forget(d.key);
             if (row) state.keys.set(keyId(r.key), { ...row, key: r.key });
             drawList();
             select(r.key);
@@ -357,7 +449,7 @@ export function create(ctx) {
     if (!ok) return;
     try {
       await api(`${base()}/key/delete`, { method: "POST", body: { db: ctx.db, keys: [d.key] } });
-      state.keys.delete(keyId(d.key));
+      forget(d.key);
       clearSelection();
       drawList();
       ctx.refreshDbs();
@@ -377,6 +469,7 @@ export function create(ctx) {
         select(key);
         ctx.refreshDbs();
       },
+      onExists: (key) => select(key),
     });
   }
 
@@ -400,6 +493,6 @@ export function create(ctx) {
         select(key, { replace: false });
       }
     },
-    hide() { clearInterval(state.ttlTimer); },
+    hide() { clearInterval(state.ttlTimer); state.scanAll = 0; },
   };
 }
