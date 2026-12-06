@@ -1,0 +1,70 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: password-manager
+  labels:
+    app.kubernetes.io/name: password-manager
+spec:
+  replicas: 1                     # never more: one pod owns the SQLite file
+  revisionHistoryLimit: 3
+  strategy:
+    type: Recreate                # the old pod must release the database before the new one starts
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: password-manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: password-manager
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: web
+        image: password-manager           # replaced by images: in kustomization.yaml
+        ports:
+        - name: https
+          containerPort: 8443
+        env:
+        - name: DATA_DIR
+          value: /data
+        # Host names browsers use to open the page: they go into the self-signed certificate.
+        - name: TLS_HOSTNAMES
+          value: localhost
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: https
+            scheme: HTTPS
+          periodSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: https
+            scheme: HTTPS
+          periodSeconds: 10
+        resources:
+          requests:
+            cpu: 20m
+            memory: 64Mi
+          limits:
+            memory: 256Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: [ALL]
+        volumeMounts:
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: data
+        persistentVolumeClaim:
+          claimName: password-manager-data

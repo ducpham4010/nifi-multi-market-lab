@@ -1,0 +1,12 @@
+# Accounts and the encrypted vault (/data/password-manager.db) plus the self-signed certificate (/data/tls).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: password-manager-data
+  labels:
+    app.kubernetes.io/name: password-manager
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 256Mi

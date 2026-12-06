@@ -1,0 +1,12 @@
+.git
+.gitlab-ci.yml
+.venv
+.pytest_cache
+__pycache__
+*.pyc
+tests
+k8s
+compose.yaml
+README.md
+requirements-dev.txt
+data

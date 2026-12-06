@@ -1,0 +1,29 @@
+# Run with Docker: docker compose up -d --build, then open https://localhost:8443
+# The browser warns about the self-signed certificate once (README: "Chứng chỉ HTTPS").
+services:
+  password-manager:
+    build: .
+    image: password-manager:local
+    restart: unless-stopped
+    ports:
+      # Only this machine can reach it. To open it to the LAN, use "8443:8443" and put the name or IP that
+      # others type into TLS_HOSTNAMES below.
+      - "127.0.0.1:8443:8443"
+    environment:
+      TLS_HOSTNAMES: localhost
+      # Your own certificate instead of the self-signed one (mount it read-only, e.g. ./certs:/certs:ro):
+      # TLS_CERT_FILE: /certs/fullchain.pem
+      # TLS_KEY_FILE: /certs/privkey.pem
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+
+volumes:
+  # Accounts and the encrypted vault (password-manager.db). Back it up, or download encrypted backups from the page.
+  data:

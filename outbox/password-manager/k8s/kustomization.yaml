@@ -1,0 +1,17 @@
+# password-manager on any Kubernetes cluster:
+#   1. set newName/newTag below to an image built from this repo (docker build -t <registry>/password-manager:<tag> .)
+#   2. kubectl create namespace password-manager
+#   3. kubectl apply -k k8s -n password-manager
+#   4. kubectl -n password-manager port-forward svc/password-manager 8443:443   ->  https://localhost:8443
+# The pod serves HTTPS itself. To reach it by name, route TLS to Service port 443 without terminating it (TLS
+# passthrough, e.g. a Gateway API TLSRoute) and add that name to TLS_HOSTNAMES in deployment.yaml.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+images:
+  - name: password-manager
+    newName: registry.example.local/password-manager
+    newTag: latest
